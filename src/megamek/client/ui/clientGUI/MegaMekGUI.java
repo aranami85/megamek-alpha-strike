@@ -141,7 +141,9 @@ import megamek.server.IGameManager;
 import megamek.server.Server;
 import megamek.server.alphaStrike.ASGameManager;
 import megamek.server.alphaStrike.ASHostGameManager;
+import megamek.common.alphaStrike.ASMessages;
 import megamek.common.alphaStrike.play.ASLobbySupport;
+import megamek.common.alphaStrike.play.ASSaveFile;
 import megamek.common.event.GameListenerAdapter;
 import megamek.common.event.player.GamePlayerChatEvent;
 import megamek.server.sbf.SBFGameManager;
@@ -467,6 +469,7 @@ public class MegaMekGUI implements IPreferenceChangeListener {
         c.gridy++;
         addBag(hostAsB, gridBagLayout, c);
         c.gridy++;
+        c.gridy++;
         addBag(loadB, gridBagLayout, c);
         c.gridy++;
         addBag(scenarioB, gridBagLayout, c);
@@ -644,6 +647,61 @@ public class MegaMekGUI implements IPreferenceChangeListener {
         startClient(hd.getPlayerName(), MMConstants.LOCALHOST, server.getPort(), GameType.TW);
     }
 
+    /**
+     * Loads a saved Alpha Strike battle (*.asgame, picked in Load Game): starts a server with it, joins as the
+     * human player (asks which one if there are several) and starts the bots that played the other side.
+     *
+     * @param file the save
+     */
+    void loadAlphaStrike(File file) {
+        ASSaveFile save;
+        try {
+            save = (ASSaveFile) ASSaveFile.read(file);
+        } catch (Exception ex) {
+            LOGGER.errorDialog(ex, ASMessages.getString("MegaMekGUI.loadAlphaStrikeFailed", ex.getMessage()),
+                  ASMessages.getString("MegaMekGUI.loadAlphaStrikeTitle"));
+            return;
+        }
+        List<String> humans = new ArrayList<>();
+        for (Player p : save.state().players()) {
+            if (!save.botTypes().containsKey(p.getName()) && !p.isObserver()) {
+                humans.add(p.getName());
+            }
+        }
+        if (humans.isEmpty()) {
+            JOptionPane.showMessageDialog(frame, ASMessages.getString("MegaMekGUI.loadAlphaStrikeNoHuman"));
+            return;
+        }
+        String me = humans.get(0);
+        if (humans.size() > 1) {
+            Object pick = JOptionPane.showInputDialog(frame, ASMessages.getString("MegaMekGUI.loadAlphaStrikeWho"),
+                  ASMessages.getString("MegaMekGUI.loadAlphaStrikeTitle"), JOptionPane.QUESTION_MESSAGE, null,
+                  humans.toArray(), me);
+            if (pick == null) {
+                return;
+            }
+            me = pick.toString();
+        }
+        int port = MMConstants.DEFAULT_PORT;
+        asLobbyHost = false;
+        if (!startServer(null, port, false, null, null, null, GameType.AS)) {
+            return;
+        }
+        megamek.common.alphaStrike.ASGame game = new megamek.common.alphaStrike.ASGame();
+        save.state().restoreInto(game, false);
+        server.setGame(game);
+        if (gameManager instanceof megamek.server.alphaStrike.ASGameManager asManager) {
+            asManager.resume(save);
+        }
+        LOGGER.info("Loaded Alpha Strike save {} (round {}, {}); playing as {}", file,
+              save.state().round(), save.state().phase(), me);
+        startClient(me, MMConstants.LOCALHOST, port, GameType.AS);
+        for (var bot : save.botTypes().entrySet()) {
+            String type = (bot.getValue() == null) ? ASLobbySupport.BOT_SCRIPTED : bot.getValue();
+            megamek.client.bot.alphaStrike.ASBots.create(bot.getKey(), MMConstants.LOCALHOST, port, type).connect();
+        }
+    }
+
     /** Alpha Strike scenario: which AI plays this bot player. */
     private String chooseAlphaStrikeBot(String botName) {
         java.util.List<String> types = new java.util.ArrayList<>();
@@ -664,7 +722,10 @@ public class MegaMekGUI implements IPreferenceChangeListener {
         return k >= 0 ? types.get(k) : ASLobbySupport.BOT_SCRIPTED;
     }
 
-    /** Alpha Strike: when the lobby's server says the battle starts, reopen this player (and local bots) as AS clients. */
+    /**
+     * Alpha Strike: when the lobby's server says the battle starts, reopen this player (and local bots) as AS
+     * clients.
+     */
     private void addAlphaStrikeSwitchListener(Client twClient, IClientGUI gui, String host, int port) {
         twClient.getGame().addGameListener(new GameListenerAdapter() {
             private boolean switched = false;
@@ -674,6 +735,9 @@ public class MegaMekGUI implements IPreferenceChangeListener {
                 String message = e.getMessage();
                 if (message == null) {
                     return;
+                }
+                if (message.contains(ASLobbySupport.SETTINGS_TAG)) {
+                    ASLobbySupport.readSettings(message);
                 }
                 if (message.contains(ASLobbySupport.LOBBY_TAG) && !ASLobbySupport.isActive()) {
                     ASLobbySupport.setActive(true);
@@ -869,6 +933,7 @@ public class MegaMekGUI implements IPreferenceChangeListener {
             public boolean accept(File dir) {
                 return dir.getName().endsWith(MMConstants.SAVE_FILE_EXT) ||
                       dir.getName().endsWith(MMConstants.SAVE_FILE_GZ_EXT) ||
+                      dir.getName().endsWith(ASSaveFile.SAVE_EXT) ||
                       dir.isDirectory();
             }
 
@@ -879,6 +944,10 @@ public class MegaMekGUI implements IPreferenceChangeListener {
         });
         int returnVal = fc.showOpenDialog(frame);
         if ((returnVal != JFileChooser.APPROVE_OPTION) || (fc.getSelectedFile() == null)) {
+            return;
+        }
+        if (fc.getSelectedFile().getName().endsWith(ASSaveFile.SAVE_EXT)) {
+            loadAlphaStrike(fc.getSelectedFile());
             return;
         }
 
@@ -1059,6 +1128,11 @@ public class MegaMekGUI implements IPreferenceChangeListener {
      */
     public void quickLoadGame() {
         File file = MegaMek.getQuickSaveFile();
+        File asFile = ASSaveFile.QUICKSAVE;
+        if (asFile.canRead() && (!file.exists() || (asFile.lastModified() > file.lastModified()))) {
+            loadAlphaStrike(asFile);       // the newer quick save is an Alpha Strike battle
+            return;
+        }
         if (!file.exists() || !file.canRead()) {
             JOptionPane.showMessageDialog(frame,
                   Messages.getFormattedString("MegaMek.LoadGameAlert.message", file.getAbsolutePath()),
@@ -1085,6 +1159,10 @@ public class MegaMekGUI implements IPreferenceChangeListener {
                   Messages.getString("MegaMek.LoadGameAlert.title"),
                   JOptionPane.ERROR_MESSAGE);
             frame.setVisible(true);
+            return;
+        }
+        if (file.getName().endsWith(ASSaveFile.SAVE_EXT)) {
+            loadAlphaStrike(file);
             return;
         }
 

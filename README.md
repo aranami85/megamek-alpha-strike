@@ -10,12 +10,19 @@ A fan-made **Alpha Strike** game mode for [MegaMek](https://megamek.org) 0.51.0.
   - Build lists in MegaMek's own lobby.
   - Units show their AS card values and PV.
   - Random Army works in PV.
-- **C3 Groups** button in the lobby: build C3, C3i and Nova networks by clicking units.
+- **C3 Groups** button in the lobby: build C3, C3i and Nova networks by clicking units, and pick which master each slave links to (company and multi-computer masters too).
 - **AI bots:**
   - AI v3: looks ahead before each move.
   - AI v2.1: a trained network.
   - A simple scripted bot.
-- **Deployment phase**, movement with the reachable hexes shown, and combat with the full to-hit breakdown. Click an enemy you can't shoot to see why.
+- **Deployment by turns** (Alpha Strike set-up rules), game length and front/back-loaded turn order in **AS Settings**, movement with the reachable hexes shown, and combat with the full to-hit breakdown. Click an enemy you can't shoot to see why.
+- **Save, load and restart** from the File menu (also mid-battle), with quick save / quick load.
+- **The unit card** in the corner is marked like a paper card: armor and structure crossed off, critical hits filled in, lowered Move / TMM / damage shown.
+- **Unit types:**
+  - BattleMechs, IndustrialMechs and QuadVees.
+  - Combat and support vehicles: tracked, wheeled, hover, naval, VTOL and WiGE (flying height, crashes, motive damage).
+  - Conventional infantry, battle armor (anti-'Mech attacks) and ProtoMechs.
+  - Transporting infantry: IT# / CAR# transports, MEC / XMEC battle armor riding Omni units and 'Mechs.
 - **Rules:**
   - Overheat, criticals and heat.
   - Woods and partial cover.
@@ -23,7 +30,8 @@ A fan-made **Alpha Strike** game mode for [MegaMek](https://megamek.org) 0.51.0.
   - C3 networks, ECM, Angel ECM and light ECM.
   - Stealth and mimetic armor.
   - AMS, shields, TSM and industrial TSM.
-  - CR, FR, CASE and CASE II, ENE, OVL, MEL, BAR, ARM, HT, JMPS and JMPW.
+  - CR, FR, CASE and CASE II, ENE, OVL, MEL, BAR, ARM, HT, JMPS and JMPW, AMP, ORO, AFC and BFC.
+- **Optional rules** in AS Settings: Variable Damage (multiple damage rolls or multiple attack rolls) and units entering buildings (infantry).
 - **Map overlays:** ECM halos and C3 network lines, which you can switch on and off.
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.

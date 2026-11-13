@@ -137,6 +137,9 @@ public class ASHostGameManager implements IGameManager {
             notes.add(ASMessages.getString("ASHostGameManager.twoSides"));
         }
         asGame.setupTeams();
+        asGame.getRules().maxTurns = rounds;
+        asGame.getRules().frontLoaded = frontLoaded;
+        asGame.getRules().setOptions(options);
         asGame.setPhase(GamePhase.STARTING_SCENARIO);
         for (String note : notes) {
             lobby.sendServerChat(note);
@@ -178,6 +181,7 @@ public class ASHostGameManager implements IGameManager {
         if (battle == null) {
             lobby.sendServerChat(connId, ASLobbySupport.LOBBY_TAG + " "
                   + ASMessages.getString("ASHostGameManager.lobbyNote"));
+            lobby.sendServerChat(connId, ASLobbySupport.settingsLine(rounds, frontLoaded, options));
         }
     }
 
@@ -223,7 +227,36 @@ public class ASHostGameManager implements IGameManager {
 
     @Override
     public List<ServerCommand> getCommandList(Server server) {
-        return lobby.getCommandList(server);
+        List<ServerCommand> commands = new ArrayList<>(lobby.getCommandList(server));
+        commands.add(new ASSettingsCommand(server, this));
+        commands.addAll(ASGameCommand.commands(server, () -> battle));
+        return commands;
+    }
+
+    private int rounds = new megamek.common.alphaStrike.play.ASRules().maxTurns;
+    private boolean frontLoaded;
+    private java.util.Set<String> options = java.util.Set.of();
+
+    /** Game length chosen in the lobby (0 = until one side is destroyed). */
+    int rounds() {
+        return rounds;
+    }
+
+    /** Front loaded turn order chosen in the lobby. */
+    boolean frontLoaded() {
+        return frontLoaded;
+    }
+
+    /** Optional rules chosen in the lobby (ASRules.OPTIONS keys). */
+    java.util.Set<String> options() {
+        return options;
+    }
+
+    /** New settings from the AS Settings dialog (via ASSettingsCommand). */
+    void setSettings(int rounds, boolean frontLoaded, java.util.Set<String> options) {
+        this.rounds = rounds;
+        this.frontLoaded = frontLoaded;
+        this.options = java.util.Set.copyOf(options);
     }
 
     @Override

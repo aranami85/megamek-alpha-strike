@@ -97,6 +97,7 @@ public class ASGame extends AbstractGame {
               || (asBoard.height != getBoard().getHeight())) {
             asBoard = new ASBoard(getBoard());
         }
+        asBoard.infantryBuildings = rules.infantryBuildings;
         return asBoard;
     }
 
@@ -261,6 +262,15 @@ public class ASGame extends AbstractGame {
         if (turn != null) {
             fireGameEvent(new GameTurnChangeEvent(this, getPlayer(turn.playerId()), prevPlayerId));
         }
+    }
+
+    /**
+     * Server-side: sets the turn index without telling anyone (when a saved game is loaded or a battle restarts).
+     *
+     * @param index the index in this phase's turn list
+     */
+    public void restoreTurnIndex(int index) {
+        turnIndex = index;
     }
 
     /** Units the given player may act with right now. */

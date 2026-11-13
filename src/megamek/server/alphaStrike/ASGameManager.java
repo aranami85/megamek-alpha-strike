@@ -33,8 +33,11 @@
 package megamek.server.alphaStrike;
 
 import megamek.common.alphaStrike.ASMessages;
+import java.io.File;
+import java.io.IOException;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,6 +46,11 @@ import java.util.Random;
 import megamek.common.Player;
 import megamek.common.alphaStrike.ASGame;
 import megamek.common.alphaStrike.play.ASEngine;
+import megamek.common.alphaStrike.play.ASGameRecord;
+import megamek.common.alphaStrike.play.ASGameState;
+import megamek.common.alphaStrike.play.ASLobbySupport;
+import megamek.common.alphaStrike.play.ASSaveFile;
+import megamek.common.alphaStrike.play.ASSituation;
 import megamek.common.alphaStrike.play.ASOrder;
 import megamek.common.alphaStrike.play.ASTurn;
 import megamek.common.alphaStrike.play.ASUnit;
@@ -74,8 +82,18 @@ public final class ASGameManager extends AbstractGameManager {
     private ASEngine engine;
     private final List<String> pendingReports = new ArrayList<>();
     /** Let players set up their units before round 1 (-Das.deploy=false skips it). */
+    /** The side that won the setup Initiative roll (it places second). */
+    private int setupWinner;
     private final boolean deployEnabled = !"false".equalsIgnoreCase(System.getProperty("as.deploy"));
     private final Random deployRandom = new Random();
+
+    /** The battle before deployment (for "restart"); null until the battle starts. */
+    private ASGameState startState;
+    /** Every decision of this battle, for the AI prediction report. */
+    private ASGameRecord record;
+    /** A loaded game waits for everyone to reconnect, then carries on where it was saved. */
+    private boolean resuming;
+    private String lastResult = "";
 
     private record PendingPacket(int recipient, Packet packet) {}
 
@@ -172,12 +190,17 @@ public final class ASGameManager extends AbstractGameManager {
             send(connId, allReportsPacket());
             send(connId, unitsPacket());
             send(connId, packetHelper.createPhaseChangePacket());
-            if (game.getPhase().usesTurns() && (game.getTurn() != null)) {
+            // (a loaded game says whose turn it is once everyone is back - see carryOn)
+            if (game.getPhase().usesTurns() && (game.getTurn() != null) && !resuming) {
                 send(connId, turnsPacket());
                 send(connId, packetHelper.createTurnIndexPacket(Player.PLAYER_NONE));
             }
         }
         sendPendingPackets();
+        if (resuming && everyoneConnected()) {
+            resuming = false;
+            carryOn();
+        }
     }
 
     // --- phases ------------------------------------------------------------------------------------
@@ -186,7 +209,9 @@ public final class ASGameManager extends AbstractGameManager {
     protected void prepareForCurrentPhase() {
         switch (game.getPhase()) {
             case INITIATIVE -> {
-                pendingReports.clear();
+                if (game.getCurrentRound() >= 1) {
+                    pendingReports.clear();       // (round 1 keeps the Deployment lines in its report)
+                }
                 resetPlayersDone(false);
                 if (game.getCurrentRound() < 0) {
                     game.setCurrentRound(0);          // first round = round 1
@@ -215,18 +240,28 @@ public final class ASGameManager extends AbstractGameManager {
                 pendingReports.add(ASMessages.getString("ASGameManager.endPhase"));
                 pendingReports.addAll(engine.endPhase());
                 checkVictory();
+                if (isGameOver()) {
+                    finishRecord();
+                }
                 game.addReports(game.getCurrentRound(), pendingReports);
                 send(roundReportPacket(pendingReports));
                 pendingReports.clear();
                 send(unitsPacket());
             }
             case DEPLOYMENT -> {
-                // before round 1: everyone is set up along their edge; players may rearrange inside their strip
-                deployAll();
-                resetPlayersDone(true);
-                transmitAllPlayerDones();
-                String line = ASMessages.getString("ASGameManager.deployment", ASEngine.DEPLOY_DEPTH);
-                send(new Packet(PacketCommand.SENDING_REPORTS, new ArrayList<>(List.of(line)), -1));
+                // before round 1 [p. 30]: a setup Initiative roll, then the sides take turns placing one unit at a
+                // time in their zone (the loser places first); uneven forces place in proportion like movement
+                send(packetHelper.createBoardsPacket());     // everyone has the map, whoever reconnected first
+                List<Integer> sides = game.sides();
+                List<String> lines = new ArrayList<>();
+                lines.add(ASMessages.getString("ASGameManager.deployment", ASEngine.DEPLOY_DEPTH * 2));
+                if (sides.size() >= 2) {
+                    setupWinner = rollSetupInitiative(sides.get(0), sides.get(1), lines);
+                }
+                pendingReports.addAll(lines);
+                send(new Packet(PacketCommand.SENDING_REPORTS, new ArrayList<>(lines), -1));
+                setTurnsFor(GamePhase.DEPLOYMENT);
+                send(turnsPacket());
                 send(unitsPacket());
             }
             case END_REPORT, VICTORY -> {
@@ -240,7 +275,7 @@ public final class ASGameManager extends AbstractGameManager {
     @Override
     protected void executeCurrentPhase() {
         switch (game.getPhase()) {
-            case MOVEMENT, FIRING -> changeToNextTurn(Player.PLAYER_NONE);
+            case DEPLOYMENT, MOVEMENT, FIRING -> changeToNextTurn(Player.PLAYER_NONE);
             default -> { }
         }
     }
@@ -248,8 +283,11 @@ public final class ASGameManager extends AbstractGameManager {
     @Override
     protected void endCurrentPhase() {
         switch (game.getPhase()) {
-            case LOUNGE, EXCHANGE, STARTING_SCENARIO -> changePhase(deployEnabled ? GamePhase.DEPLOYMENT
-                  : GamePhase.INITIATIVE);
+            case LOUNGE, EXCHANGE, STARTING_SCENARIO -> {
+                startState = ASGameState.capture(game, setupWinner, pendingReports);
+                startRecord();
+                changePhase(deployEnabled ? GamePhase.DEPLOYMENT : GamePhase.INITIATIVE);
+            }
             case DEPLOYMENT, INITIATIVE_REPORT -> changePhase(GamePhase.INITIATIVE);
             case INITIATIVE -> changePhase(GamePhase.MOVEMENT);
             case MOVEMENT -> changePhase(GamePhase.FIRING);
@@ -274,14 +312,22 @@ public final class ASGameManager extends AbstractGameManager {
         List<Integer> sides = game.sides();
         List<ASTurn> turns = new ArrayList<>();
         if (sides.size() >= 2) {
-            int winner = game.getInitiativeWinner();
+            boolean deploying = phase.isDeployment();
+            int winner = deploying ? setupWinner : game.getInitiativeWinner();
             int loser = (sides.get(0) == winner) ? sides.get(1) : sides.get(0);
-            List<Integer> order = phase.isMovement() ? engine.movementOrder(loser, winner)
-                  : engine.combatOrder(loser, winner);
+            List<Integer> order;
+            if (deploying) {
+                order = engine.deploymentOrder(loser, winner);
+            } else if (phase.isMovement()) {
+                order = engine.movementOrder(loser, winner);
+            } else {
+                order = engine.combatOrder(loser, winner);
+            }
             // units left to act per player, to share a team's steps among its players
             Map<Integer, Integer> left = new HashMap<>();
             for (ASUnit u : game.getUnits()) {
-                if (u.alive() && (u.position != null)) {
+                boolean counts = deploying ? (u.position == null) : (u.position != null);
+                if (u.alive() && counts) {
                     left.merge(u.getOwnerId(), 1, Integer::sum);
                 }
             }
@@ -344,13 +390,17 @@ public final class ASGameManager extends AbstractGameManager {
         }
         if (order.isMove() && game.getPhase().isMovement()) {
             int dest = game.asBoard().index(new megamek.common.board.Coords(order.x(), order.y()));
-            if (!engine.isLegalMove(unit, dest, order.mode())) {
+            if (!engine.isLegalMove(unit, dest, order.mode(), order.air())) {
                 LOGGER.error("Illegal move for {}: {}", unit, order);
                 send(connId, unitPacket(unit));
                 return;
             }
+            String where = hexName(new megamek.common.board.Coords(order.x(), order.y()));
+            recordDecision(connId, unit, 0, new int[] { unit.getId(), dest, order.mode(), order.facing() },
+                  (order.mode() == ASUnit.STAND) ? ASMessages.getString("ASGameManager.recordStand", unit.name, where)
+                  : ASMessages.getString("ASGameManager.recordMove", unit.name, ASUnit.modeName(order.mode()), where));
             String from = hexName(unit.position);
-            engine.applyMove(unit, dest, order.mode(), order.facing());
+            List<String> flight = engine.applyMove(unit, dest, order.mode(), order.facing(), order.air());
             if ((order.mode() != ASUnit.STAND) && (order.mode() != ASUnit.IMMOBILE)) {
                 String verb = switch (order.mode()) {
                     case ASUnit.JUMP -> ASMessages.getString("ASGameManager.jumps");
@@ -362,8 +412,18 @@ public final class ASGameManager extends AbstractGameManager {
                 pendingReports.add(line);
                 send(new Packet(PacketCommand.SENDING_REPORTS, new ArrayList<>(List.of(line)), -1)); // live log
             }
+            if (!flight.isEmpty()) {                       // take-off, landing, QuadVee conversion, crash
+                pendingReports.addAll(flight);
+                send(new Packet(PacketCommand.SENDING_REPORTS, new ArrayList<>(flight), -1));
+            }
             send(unitPacket(unit));
         } else if (!order.isMove() && game.getPhase().isFiring()) {
+            ASUnit chosen = game.getUnit(order.targetId());
+            recordDecision(connId, unit, 1, new int[] { unit.getId(), order.targetId(), order.physical() ? 1 : 0,
+                  order.overheat() }, (chosen == null) ? ASMessages.getString("ASGameManager.recordHold", unit.name)
+                  : ASMessages.getString(order.physical() ? "ASGameManager.recordPhysical"
+                  : "ASGameManager.recordAttack", unit.name, chosen.name)
+                  + ((order.overheat() > 0) ? " OV" + order.overheat() : ""));
             List<String> lines = engine.applyAttack(unit, order.targetId(), order.physical(), order.overheat(),
                   order.rearTargetId());
             pendingReports.addAll(lines);
@@ -384,20 +444,24 @@ public final class ASGameManager extends AbstractGameManager {
         changeToNextTurn(connId);
     }
 
-    /** Deployment Phase: a player moves (or turns) one of their units inside their strip. No turns: any order. */
+    /** Deployment Phase: on their turn, a player places one of their units in their zone. */
     private void receiveDeployment(int connId, ASOrder order) {
+        ASTurn turn = game.getTurn();
         ASUnit unit = game.getUnit(order.unitId());
-        Player player = game.getPlayer(connId);
-        if ((unit == null) || (player == null) || (unit.getOwnerId() != connId) || !order.isMove() || player.isDone()) {
+        boolean validTurn = (turn != null) && (unit != null) && turn.isValid(connId, unit, game);
+        int dest = game.asBoard().index(new megamek.common.board.Coords(order.x(), order.y()));
+        if (!validTurn || !order.isMove() || !engine.placeUnit(unit, dest, order.facing(), order.air())) {
             LOGGER.error("Player {} sent a bad deployment order {}", connId, order);
+            send(connId, turnsPacket());
+            send(connId, packetHelper.createTurnIndexPacket(Player.PLAYER_NONE));
             send(connId, unitsPacket());
             return;
         }
-        int dest = game.asBoard().index(new megamek.common.board.Coords(order.x(), order.y()));
-        if (!engine.redeploy(unit, dest, order.facing())) {
-            LOGGER.error("Can't deploy {} there: {}", unit, order);
-        }
-        send(unitsPacket());      // (a swap moves two units)
+        String line = ASMessages.getString("ASGameManager.placed", tag(unit), hexName(unit.position));
+        pendingReports.add(line);
+        send(new Packet(PacketCommand.SENDING_REPORTS, new ArrayList<>(List.of(line)), -1));
+        send(unitPacket(unit));
+        changeToNextTurn(connId);
     }
 
     private static String hexName(megamek.common.board.Coords c) {
@@ -412,36 +476,31 @@ public final class ASGameManager extends AbstractGameManager {
     // --- deployment and victory -------------------------------------------------------------------
 
     /** Units without a position deploy automatically along their player's edge (scenario "deploy:"). */
+    /** The setup Initiative roll [p. 30]: 2d6 each, re-roll ties; the loser places first. Returns the winner. */
+    private int rollSetupInitiative(int sideA, int sideB, List<String> lines) {
+        int a;
+        int b;
+        do {
+            a = engine.roll2d6();
+            b = engine.roll2d6();
+        } while (a == b);
+        int winner = (a > b) ? sideA : sideB;
+        int loser = (winner == sideA) ? sideB : sideA;
+        lines.add(ASMessages.getString("ASGameManager.setupInitiative", game.sideName(sideA), a, game.sideName(sideB),
+              b, game.sideName(loser)));
+        return winner;
+    }
+
     private void deployAll() {
-        List<Integer> sides = game.sides();
-        for (int k = 0; k < sides.size(); k++) {
-            int side = sides.get(k);
-            int edge = (k == 0) ? 3 : 1; // default: first side west, second side east
-            for (Player p : game.getPlayersList()) {
-                if (game.sideOfPlayer(p.getId()) == side) {
-                    String start = megamek.common.interfaces.IStartingPositions.START_LOCATION_NAMES[
-                          Math.max(0, Math.min(p.getStartingPos(),
-                                megamek.common.interfaces.IStartingPositions.START_LOCATION_NAMES.length - 1))];
-                    if (start.startsWith("EDG") || start.startsWith("CTR") || start.equals("Any")) {
-                        continue;                     // "any"/edge/center: keep the default edge
-                    } else if (start.startsWith("N")) {
-                        edge = 0;
-                    } else if (start.startsWith("S")) {
-                        edge = 2;
-                    } else if (start.startsWith("E")) {
-                        edge = 1;
-                    } else if (start.startsWith("W")) {
-                        edge = 3;
-                    }
-                }
-            }
-            engine.deploy(side, edge, deployRandom);
+        for (int side : game.sides()) {
+            engine.deploy(side, engine.deployEdge(side), deployRandom);
         }
     }
 
     private boolean isGameOver() {
         long sidesLeft = game.sides().stream().filter(s -> game.aliveCount(s) > 0).count();
-        return (sidesLeft <= 1) || (game.getCurrentRound() >= game.getRules().maxTurns);
+        int maxRounds = game.getRules().maxTurns;           // 0 = until one side is destroyed
+        return (sidesLeft <= 1) || ((maxRounds > 0) && (game.getCurrentRound() >= maxRounds));
     }
 
     private void checkVictory() {
@@ -463,10 +522,179 @@ public final class ASGameManager extends AbstractGameManager {
             double sb = engine.score(b);
             result = (Math.abs(sa - sb) < 0.05) ? ASMessages.getString("ASGameManager.drawTime")
                   : ASMessages.getString("ASGameManager.winsOnPoints", game.sideName((sa > sb) ? a : b));
-            result += String.format(" - left: %s %.0f%%, %s %.0f%%", game.sideName(a), 100 * sa, game.sideName(b),
-                  100 * sb);
+            result += ASMessages.getString("ASGameManager.strengthLeft", game.sideName(a), Math.round(100 * sa),
+                  game.sideName(b), Math.round(100 * sb));
         }
-        pendingReports.add(ASMessages.getString("ASGameManager.gameOver", result));
+        lastResult = ASMessages.getString("ASGameManager.gameOver", result);
+        pendingReports.add(lastResult);
+    }
+
+    // --- game record, save, load, restart ----------------------------------------------------------
+
+    private static String now(String pattern) {
+        return LocalDateTime.now().format(DateTimeFormatter.ofPattern(pattern));
+    }
+
+    private void startRecord() {
+        List<String> names = new ArrayList<>();
+        for (int side : game.sides()) {
+            names.add(game.sideName(side));
+        }
+        record = new ASGameRecord(String.join(" vs ", names), now("yyyy-MM-dd HH:mm"));
+        var msg = ASSituation.JSON.createObjectNode();
+        ASSituation.putSituation(msg, game);
+        record.setMap(game.asBoard().width, game.asBoard().height, msg.get("hexes").toString());
+        for (ASUnit u : game.getUnits()) {
+            record.unitNames().put(u.getId(), u.name);
+        }
+    }
+
+    /** Notes what a player did and the situation they did it in (for the AI prediction report). */
+    private void recordDecision(int playerId, ASUnit unit, int phase, int[] actual, String text) {
+        if (record == null) {
+            return;
+        }
+        try {
+            Player p = game.getPlayer(playerId);
+            String situation = ASSituation.decisionMessage(game, playerId, phase, game.eligibleUnits(playerId),
+                  false).toString();
+            record.add(new ASGameRecord.Entry(game.getCurrentRound(), phase, (p == null) ? "?" : p.getName(),
+                  (p != null) && p.isBot(), unit.name, situation, actual, text));
+        } catch (Exception ex) {
+            LOGGER.warn("Could not record a decision: {}", ex.getMessage());
+        }
+    }
+
+    private void finishRecord() {
+        if (record == null) {
+            return;
+        }
+        record.setResult(List.of(lastResult));
+        writeRecord();
+    }
+
+    /**
+     * Writes the game record so far to savegames/alphastrike/records.
+     *
+     * @return the file, or null if there is nothing to write
+     */
+    File writeRecord() {
+        if ((record == null) || record.entries().isEmpty()) {
+            return null;
+        }
+        File file = new File(ASSaveFile.RECORD_DIR, ASSaveFile.safeName(record.started().replace(':', '-') + " "
+              + record.title()) + ASSaveFile.RECORD_EXT);
+        try {
+            ASSaveFile.write(file, record);
+            return file;
+        } catch (IOException ex) {
+            LOGGER.error(ex, "Could not write the game record {}", file);
+            return null;
+        }
+    }
+
+    /**
+     * Saves the battle, with the battle before deployment and the record so far.
+     *
+     * @param name a name (saved as savegames/name.asgame) or a full path (File - Save Game)
+     *
+     * @return the file
+     *
+     * @throws IOException if it can't be written
+     */
+    File save(String name) throws IOException {
+        Map<String, String> bots = new HashMap<>();
+        for (Player p : game.getPlayersList()) {
+            if (p.isBot()) {
+                bots.put(p.getName(), ASLobbySupport.botType(p.getName()));
+            }
+        }
+        File file;
+        if (new File(name).isAbsolute()) {
+            // a path from File - Save Game; always an .asgame file, so no other kind of file can be overwritten
+            file = new File(name.endsWith(ASSaveFile.SAVE_EXT) ? name : name + ASSaveFile.SAVE_EXT);
+        } else {
+            file = new File(ASSaveFile.SAVE_DIR, ASSaveFile.safeName(name) + ASSaveFile.SAVE_EXT);
+        }
+        ASSaveFile.write(file, new ASSaveFile(ASGameState.capture(game, setupWinner, pendingReports), startState,
+              bots, record));
+        writeRecord();
+        return file;
+    }
+
+    /** @return true if the battle can be saved (it has started and isn't over) */
+    boolean inBattle() {
+        return (startState != null) && !game.getPhase().isVictory();
+    }
+
+    /** @return true if the battle has started (it can be restarted, also once it is over) */
+    boolean started() {
+        return startState != null;
+    }
+
+    /**
+     * Starts the battle again from deployment, with the same forces and map (everyone stays connected).
+     *
+     * @return false if the battle hasn't started yet
+     */
+    boolean restart() {
+        if (startState == null) {
+            return false;
+        }
+        writeRecord();
+        startState.restoreInto(game, true);
+        setupWinner = startState.setupWinner();
+        pendingReports.clear();
+        startRecord();
+        for (Player p : game.getPlayersList()) {
+            p.setDone(false);
+        }
+        send(allReportsPacket());
+        send(unitsPacket());
+        send(packetHelper.createCurrentRoundNumberPacket());
+        changePhase(deployEnabled ? GamePhase.DEPLOYMENT : GamePhase.INITIATIVE);
+        sendPendingPackets();
+        return true;
+    }
+
+    /**
+     * Gets ready to carry on a saved battle: call after the server has the loaded game (server.setGame). The
+     * players reconnect by name; when the last one is back, the battle carries on where it was saved.
+     *
+     * @param save the save file
+     */
+    public void resume(ASSaveFile save) {
+        startState = save.start();
+        record = (save.record() != null) ? save.record() : null;
+        setupWinner = save.state().setupWinner();
+        pendingReports.clear();
+        pendingReports.addAll(save.state().pendingReports());
+        save.botTypes().forEach(ASLobbySupport::setBotType);
+        for (Player p : game.getPlayersList()) {
+            p.setGhost(true);
+            p.setDone(false);
+        }
+        resuming = true;
+    }
+
+    private boolean everyoneConnected() {
+        for (Player p : game.getPlayersList()) {
+            if (p.isGhost() && !p.isObserver() && game.getUnits().stream().anyMatch(u -> u.getOwnerId() == p.getId())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** A loaded battle: everyone is back, so tell them whose turn it is (bots act on that). */
+    private void carryOn() {
+        sendServerChat(ASMessages.getString("ASGameManager.loaded", game.getCurrentRound(),
+              game.getPhase().toString()));
+        if (game.getPhase().usesTurns() && (game.getTurn() != null)) {
+            send(turnsPacket());
+            send(packetHelper.createTurnIndexPacket(Player.PLAYER_NONE));
+        }
+        sendPendingPackets();
     }
 
     // --- the rest of IGameManager ------------------------------------------------------------------
@@ -489,15 +717,6 @@ public final class ASGameManager extends AbstractGameManager {
     /** At the start, wait until every player who owns units has connected (bots and humans reconnecting). */
     @Override
     protected void checkReady() {
-        if (game.getPhase().isDeployment()) {
-            for (Player p : game.getPlayersList()) {
-                if (!p.isGhost() && !p.isObserver() && !p.isDone()) {
-                    return;
-                }
-            }
-            endCurrentPhase();
-            return;
-        }
         if (game.getPhase() == GamePhase.STARTING_SCENARIO) {
             for (Player p : game.getPlayersList()) {
                 if (p.isGhost() && !p.isObserver()
@@ -523,7 +742,7 @@ public final class ASGameManager extends AbstractGameManager {
 
     @Override
     public List<ServerCommand> getCommandList(Server server) {
-        return Collections.emptyList();
+        return ASGameCommand.commands(server, () -> this);
     }
 
     @Override

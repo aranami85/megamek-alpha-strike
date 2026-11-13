@@ -58,8 +58,11 @@ import javax.swing.JList;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.ListSelectionModel;
+import javax.swing.SwingUtilities;
 
 import megamek.common.Player;
+import megamek.common.equipment.Mounted;
+import megamek.common.equipment.WeaponType;
 import megamek.common.game.Game;
 import megamek.common.units.Entity;
 import megamek.common.util.C3Util;
@@ -70,9 +73,10 @@ import megamek.common.util.C3Util;
  * Click <b>New group</b>, then click the units to add. The window keeps the group legal as you go (Alpha Strike:
  * Commander's Edition pp. 80-82, same as MegaMek's own C3 rules):
  * <ul>
- * <li>standard / boosted C3: at least one master; a master runs up to 3 units. With two or more masters, one is the
- * company master and up to 3 others run their own lances of slaves under it (MegaMek's rule: a company master only
- * takes slaves directly if it has two C3 master computers, "x2"). 12 units at most.</li>
+ * <li>standard / boosted C3: at least one master. Each master computer runs up to 3 units, so a unit with two
+ * (C3M2, "x2") can run two lances of slaves. With two or more masters, one is the company master: its first computer
+ * links up to 3 lance masters, any other computer runs its own slaves (configurations 1-4 on p. 81).</li>
+ * <li>Each slave's row has a "under" box to pick which master it links to (otherwise the window picks).</li>
  * <li>C3i: up to 6 C3i units, no master. Nova CEWS: up to 3 Nova units.</li>
  * </ul>
  * Units that can't be added any more are greyed out. The links are MegaMek's normal C3 links, so they show in the
@@ -95,7 +99,8 @@ public class ASC3GroupDialog extends JDialog {
 
     private record Group(Entity root, List<Entity> members, Kind kind) { }
 
-    private static final int MAX_NETWORK = 12;
+    private static final int MAX_NETWORK = 16;
+    private static final int MAX_LANCES = 3;
 
     private final ChatLounge lounge;
     private final JComboBox<String> playerBox = new JComboBox<>();
@@ -112,6 +117,8 @@ public class ASC3GroupDialog extends JDialog {
     private final JButton saveButton = new JButton(msg("ASC3GroupDialog.saveGroup"));
     private final JButton cancelButton = new JButton(msg("ASC3GroupDialog.cancel"));
     private final List<Entity> picked = new ArrayList<>();
+    private final Map<Entity, Entity> chosenMaster = new java.util.HashMap<>();
+    private Group editing;
     private final List<Entity> topChoices = new ArrayList<>();
     private boolean building;
     private boolean updatingTop;
@@ -189,7 +196,7 @@ public class ASC3GroupDialog extends JDialog {
         rightButtons.setAlignmentX(LEFT_ALIGNMENT);
         rightSouth.add(rightButtons);
         right.add(rightSouth, BorderLayout.SOUTH);
-        right.setPreferredSize(new Dimension(460, 460));
+        right.setPreferredSize(new Dimension(620, 460));
 
         newButton.addActionListener(e -> startBuilding(null));
         editButton.addActionListener(e -> {
@@ -331,24 +338,72 @@ public class ASC3GroupDialog extends JDialog {
     }
 
     /**
-     * Can a standard network hold this many masters and slaves (with up to `spare` more masters still to come)?
-     * One master: 3 slaves. More: a company master with up to 3 lance masters (2 if it has a double computer, which
-     * may then also take 3 slaves itself), 3 slaves per lance master. Never more than 12 units.
+     * How many C3 master computers a unit carries (C3M2 = 2...). Each one runs up to 3 other units.
+     *
+     * @param e the unit
+     *
+     * @return 1 or more for a master, 0 for other units
      */
-    private static boolean standardFits(long masters, long slaves, long spare, boolean topDouble) {
-        for (long k = 0; k <= spare; k++) {
-            long m = masters + k;
-            long cap = (m == 1) ? 3 : 3 * (m - 1) + (topDouble ? 3 : 0);
-            boolean mastersOk = (m >= 1) && ((m == 1) || (m - 1 <= (topDouble ? 2 : 3)));
-            if (mastersOk && (slaves <= cap) && (m + slaves <= MAX_NETWORK)) {
-                return true;
+    static int computers(Entity e) {
+        if (kind(e) != Kind.MASTER) {
+            return 0;
+        }
+        int n = 0;
+        for (Mounted<?> m : e.getEquipment()) {
+            if (m.getType().hasFlag(WeaponType.F_C3M) || m.getType().hasFlag(WeaponType.F_C3MBS)) {
+                n++;
             }
         }
-        return false;
+        return Math.max(n, e.hasC3MM() ? 2 : 1);
     }
 
-    private boolean topDouble() {
-        return (top != null) && top.hasC3MM();
+    /** The company master of the picked masters: the chosen one, or the one with the most computers. */
+    private Entity company(List<Entity> masters) {
+        if ((top != null) && masters.contains(top)) {
+            return top;
+        }
+        return masters.stream().max(Comparator.comparingInt(ASC3GroupDialog::computers)).orElse(null);
+    }
+
+    /**
+     * How many slaves a master can take in this group: a lone master 3 per computer; the company master 3 per
+     * computer after its first (that one links the lance masters); a lance master 3 per computer.
+     */
+    private static int slaveRoom(Entity master, Entity company, boolean hasLances) {
+        int c = computers(master);
+        return 3 * (((master == company) && hasLances) ? (c - 1) : c);
+    }
+
+    /** Can these masters (the first entry of `company` decides) hold this many slaves? */
+    private static boolean fits(List<Entity> masters, Entity company, long slaves) {
+        if (masters.isEmpty()) {
+            return slaves == 0;
+        }
+        if (masters.size() - 1 > MAX_LANCES) {
+            return false;
+        }
+        boolean hasLances = masters.size() > 1;
+        long room = masters.stream().mapToLong(m -> slaveRoom(m, company, hasLances)).sum();
+        return (slaves <= room) && (masters.size() + slaves <= MAX_NETWORK);
+    }
+
+    /** Could the masters hold the slaves, if more of the player's free masters were added (best ones first)? */
+    private boolean fitsWithSpare(List<Entity> masters, long slaves, List<Entity> spare) {
+        List<Entity> trial = new ArrayList<>(masters);
+        List<Entity> sorted = new ArrayList<>(spare);
+        sorted.sort(Comparator.comparingInt(ASC3GroupDialog::computers).reversed());
+        for (int k = 0; k <= sorted.size(); k++) {
+            if (k > 0) {
+                trial.add(sorted.get(k - 1));
+            }
+            if (!trial.isEmpty()) {
+                Entity company = trial.stream().max(Comparator.comparingInt(ASC3GroupDialog::computers)).get();
+                if (fits(trial, ((top != null) && trial.contains(top)) ? top : company, slaves)) {
+                    return true;
+                }
+            }
+        }
+        return trial.isEmpty() && (slaves == 0);
     }
 
     /** May this unit still be added to the group being built? */
@@ -367,46 +422,75 @@ public class ASC3GroupDialog extends JDialog {
         if (k.nonHierarchic()) {
             return false;
         }
-        long m = count(picked, Kind.MASTER) + ((k == Kind.MASTER) ? 1 : 0);
-        long s = count(picked, Kind.SLAVE) + ((k == Kind.SLAVE) ? 1 : 0);
-        long spare = myC3Units().stream().filter(u -> !picked.contains(u) && (u != e) && (kind(u) == Kind.MASTER))
-              .count();
-        return standardFits(m, s, spare, topDouble());
+        List<Entity> masters = new ArrayList<>(picked.stream().filter(u -> kind(u) == Kind.MASTER).toList());
+        if (k == Kind.MASTER) {
+            masters.add(e);
+        }
+        long slaves = count(picked, Kind.SLAVE) + ((k == Kind.SLAVE) ? 1 : 0);
+        List<Entity> spare = myC3Units().stream().filter(u -> !picked.contains(u) && (u != e)
+              && (kind(u) == Kind.MASTER)).toList();
+        return fitsWithSpare(masters, slaves, spare);
     }
 
-    /** Lance masters (the masters under the company master) and which slaves go to which master. */
+    /**
+     * Lance masters (the masters under the company master) and which slaves go to which master: the master picked in
+     * the slave's "under" box if it has room, otherwise the lance master with the fewest slaves, then the company
+     * master.
+     */
     private Map<Entity, List<Entity>> structure() {
         Map<Entity, List<Entity>> tree = new LinkedHashMap<>();
         List<Entity> masters = picked.stream().filter(e -> kind(e) == Kind.MASTER).toList();
         if (masters.isEmpty()) {
             return tree;
         }
-        Entity company = ((top != null) && masters.contains(top)) ? top : masters.get(0);
+        Entity company = company(masters);
         tree.put(company, new ArrayList<>());
         List<Entity> lances = masters.stream().filter(m -> m != company).toList();
+        boolean hasLances = !lances.isEmpty();
+        Map<Entity, Integer> slaveCount = new java.util.HashMap<>();
         for (Entity m : lances) {
             tree.get(company).add(m);
             tree.put(m, new ArrayList<>());
         }
-        for (Entity s : picked) {
-            if (kind(s) != Kind.SLAVE) {
-                continue;
+        List<Entity> slaves = picked.stream().filter(e -> kind(e) == Kind.SLAVE).toList();
+        List<Entity> unplaced = new ArrayList<>();
+        for (Entity s : slaves) {
+            Entity want = chosenMaster.get(s);
+            if ((want != null) && tree.containsKey(want)
+                  && (slaveCount.getOrDefault(want, 0) < slaveRoom(want, company, hasLances))) {
+                tree.get(want).add(s);
+                slaveCount.merge(want, 1, Integer::sum);
+            } else {
+                unplaced.add(s);
             }
-            Entity best = null;               // lance masters first (fewest slaves), then the company master
+        }
+        for (Entity s : unplaced) {
+            Entity best = null;
             for (Entity m : lances) {
-                if ((tree.get(m).size() < 3) && ((best == null) || (tree.get(m).size() < tree.get(best).size()))) {
+                int n = slaveCount.getOrDefault(m, 0);
+                if ((n < slaveRoom(m, company, true)) && ((best == null) || (n < slaveCount.getOrDefault(best, 0)))) {
                     best = m;
                 }
             }
-            long companySlaves = tree.get(company).stream().filter(x -> kind(x) == Kind.SLAVE).count();
-            if ((best == null) && (lances.isEmpty() || company.hasC3MM()) && (companySlaves < 3)) {
-                best = company;                // a lone master, or a company master with a double computer
+            if ((best == null) && (slaveCount.getOrDefault(company, 0) < slaveRoom(company, company, hasLances))) {
+                best = company;
             }
             if (best != null) {
                 tree.get(best).add(s);
+                slaveCount.merge(best, 1, Integer::sum);
             }
         }
         return tree;
+    }
+
+    /** The master a slave ends up under in the group being built (null if none has room). */
+    private Entity masterOf(Entity slave, Map<Entity, List<Entity>> tree) {
+        for (var en : tree.entrySet()) {
+            if (en.getValue().contains(slave)) {
+                return en.getKey();
+            }
+        }
+        return null;
     }
 
     // --- window --------------------------------------------------------------------------------------------
@@ -421,6 +505,7 @@ public class ASC3GroupDialog extends JDialog {
         unitRows.removeAll();
         List<Group> groups = currentGroups();
         List<Entity> units = myC3Units();
+        Map<Entity, List<Entity>> tree = structure();
         if (units.isEmpty()) {
             unitRows.add(new JLabel(msg("ASC3GroupDialog.noC3Units")));
         }
@@ -428,7 +513,7 @@ public class ASC3GroupDialog extends JDialog {
             int g = groupNumberOf(e, groups);
             boolean in = picked.contains(e);
             String role = kind(e).label() + (e.hasBoostedC3() ? msg("ASC3GroupDialog.boosted") : "")
-                  + (e.hasC3MM() ? msg("ASC3GroupDialog.double") : "");
+                  + ((computers(e) > 1) ? msg("ASC3GroupDialog.computers", String.valueOf(computers(e))) : "");
             String where = "";
             if (g > 0) {
                 where = msg((building && !in) ? "ASC3GroupDialog.inGroupMove" : "ASC3GroupDialog.inGroup", g);
@@ -440,13 +525,20 @@ public class ASC3GroupDialog extends JDialog {
                     picked.add(e);
                 } else {
                     picked.remove(e);
+                    chosenMaster.remove(e);
                     if (e == top) {
                         top = null;
                     }
                 }
                 refreshRows();
             });
-            unitRows.add(box);
+            JPanel row = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+            row.setAlignmentX(LEFT_ALIGNMENT);
+            row.add(box);
+            if (building && in && (kind(e) == Kind.SLAVE) && (tree.size() > 1)) {
+                row.add(underBox(e, tree));
+            }
+            unitRows.add(row);
         }
         // company master choice
         updatingTop = true;
@@ -457,7 +549,7 @@ public class ASC3GroupDialog extends JDialog {
             top = null;
         }
         if ((top == null) && !masters.isEmpty()) {
-            top = masters.get(0);
+            top = company(masters);
         }
         for (Entity m : masters) {
             topChoices.add(m);
@@ -469,7 +561,11 @@ public class ASC3GroupDialog extends JDialog {
         topBox.setEnabled(building && (masters.size() >= 2));
         updatingTop = false;
         preview.setText(building ? "<html>" + previewHtml() + "</html>" : " ");
-        message.setText(building ? (problem() == null) ? " " : problem() : " ");
+        String text = building ? problem() : null;
+        if (building && (text == null)) {
+            text = moveWarning(groups);
+        }
+        message.setText((text == null) ? " " : "<html>" + text + "</html>");
         updateButtons();
         unitRows.revalidate();
         unitRows.repaint();
@@ -489,10 +585,48 @@ public class ASC3GroupDialog extends JDialog {
         if (k.nonHierarchic()) {
             return null;
         }
-        if (!standardFits(m, s, 0, topDouble())) {
+        List<Entity> masters = picked.stream().filter(e -> kind(e) == Kind.MASTER).toList();
+        if (masters.size() - 1 > MAX_LANCES) {
+            return msg("ASC3GroupDialog.tooManyMasters");
+        }
+        if (!fits(masters, company(masters), s)) {
             return msg((m > 1) ? "ASC3GroupDialog.tooManySlavesN" : "ASC3GroupDialog.tooManySlaves1", m);
         }
         return null;
+    }
+
+    /** A note when the group takes a master or slave away from another group (null if it doesn't). */
+    private String moveWarning(List<Group> groups) {
+        for (Entity e : picked) {
+            int g = groupNumberOf(e, groups);
+            if ((g > 0) && ((editing == null) || !editing.members().contains(e))) {
+                return msg("ASC3GroupDialog.movesFrom", e.getShortName(), String.valueOf(g));
+            }
+        }
+        return null;
+    }
+
+    /** The "under" box of a slave row: which master of the group it links to. */
+    private JComboBox<String> underBox(Entity slave, Map<Entity, List<Entity>> tree) {
+        List<Entity> masters = new ArrayList<>(tree.keySet());
+        JComboBox<String> combo = new JComboBox<>();
+        for (Entity m : masters) {
+            combo.addItem(msg("ASC3GroupDialog.under", m.getShortName()));
+        }
+        Entity now = masterOf(slave, tree);
+        if (now != null) {
+            combo.setSelectedIndex(masters.indexOf(now));
+        } else {
+            combo.setSelectedIndex(-1);
+        }
+        combo.addActionListener(ev -> {
+            int i = combo.getSelectedIndex();
+            if ((i >= 0) && (masters.get(i) != now)) {
+                chosenMaster.put(slave, masters.get(i));
+                SwingUtilities.invokeLater(this::refreshRows);
+            }
+        });
+        return combo;
     }
 
     private String previewHtml() {
@@ -505,7 +639,9 @@ public class ASC3GroupDialog extends JDialog {
             return msg("ASC3GroupDialog.nhNetwork", k.label(), picked.size(), max);
         }
         long m = count(picked, Kind.MASTER);
-        long cap = (m <= 1) ? 4 : Math.min(MAX_NETWORK, m + 3 * (m - 1) + (topDouble() ? 3 : 0));
+        List<Entity> masterList = picked.stream().filter(e -> kind(e) == Kind.MASTER).toList();
+        Entity companyMaster = company(masterList);
+        long cap = m + masterList.stream().mapToLong(x -> slaveRoom(x, companyMaster, m > 1)).sum();
         StringBuilder sb = new StringBuilder(msg("ASC3GroupDialog.count", picked.size(), cap));
         Map<Entity, List<Entity>> tree = structure();
         if (!tree.isEmpty()) {
@@ -565,17 +701,26 @@ public class ASC3GroupDialog extends JDialog {
 
     private void startBuilding(Group group) {
         building = true;
+        editing = group;
         picked.clear();
+        chosenMaster.clear();
         top = null;
         if (group != null) {
             picked.addAll(group.members());
             top = group.root();
+            for (Entity e : group.members()) {
+                if ((kind(e) == Kind.SLAVE) && (e.getC3Master() != null)) {
+                    chosenMaster.put(e, e.getC3Master());      // keep the links it has now
+                }
+            }
         }
         refreshRows();
     }
 
     private void stopBuilding() {
         building = false;
+        editing = null;
+        chosenMaster.clear();
         picked.clear();
         top = null;
         refreshRows();
@@ -611,7 +756,7 @@ public class ASC3GroupDialog extends JDialog {
             }
             for (Entity child : tree.get(company)) {
                 if (kind(child) != Kind.MASTER) {
-                    child.setC3Master(company, true);     // a slave in one of the company master's free slots
+                    child.setC3Master(company, true);     // a slave on one of the company master's other computers
                 }
             }
             for (var en : tree.entrySet()) {

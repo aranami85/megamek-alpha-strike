@@ -59,7 +59,8 @@ import megamek.common.board.Coords;
  * picture), turned to face the hex edge it faces (an arrow for plain counters), a name label with armor (white) and
  * structure (orange) pips, heat, and a to-hit tag when it can be attacked. Selected = yellow hex outline, looked-at =
  * cyan, chosen target = red. Units that have already acted this phase are dimmed. Units destroyed this turn get the red
- * X at once (they leave the map in the End Phase). A "ghost" shows where a unit is planning to move.
+ * X at once; from the next turn they show as MegaMek's wreck picture, under any unit standing in the same hex. A
+ * "ghost" shows where a unit is planning to move.
  */
 public class ASUnitSprite extends Sprite {
 
@@ -75,6 +76,7 @@ public class ASUnitSprite extends Sprite {
     private boolean selected;
     private boolean viewed;
     private boolean done;
+    private int riders;                 // infantry riding in / on it (shown as "+n")
     private String targetText;          // e.g. "8+" when this unit can be attacked by the selected unit
     private boolean isTarget;           // the attack target currently chosen
 
@@ -105,6 +107,11 @@ public class ASUnitSprite extends Sprite {
     /** Already moved (Movement Phase) or attacked (Combat Phase): drawn a bit darker. */
     public void setDone(boolean done) {
         this.done = done;
+    }
+
+    /** How many infantry units ride in or on it. */
+    public void setRiders(int riders) {
+        this.riders = riders;
     }
 
     /** Shows the roll needed to hit it ("8+"); chosen = it is the chosen target. */
@@ -141,6 +148,17 @@ public class ASUnitSprite extends Sprite {
             g.setStroke(new BasicStroke(3.5f));
             g.setColor(isTarget ? Color.RED : (selected ? Color.YELLOW : Color.CYAN));
             g.drawPolygon(HEX);
+        }
+
+        // a wreck from an earlier turn: MegaMek's wreck picture, drawn under the units that are still fighting
+        BufferedImage wreckPicture = (unit.destroyed && !ghost) ? ASUnitImages.wreckFor(unit, owner) : null;
+        if (wreckPicture != null) {
+            AffineTransform old = g.getTransform();
+            g.rotate(Math.toRadians(facing * 60), 42, 36);
+            g.drawImage(wreckPicture, 0, 0, null);
+            g.setTransform(old);
+            g.dispose();
+            return;
         }
 
         BufferedImage picture = ASUnitImages.imageFor(unit, owner);
@@ -193,6 +211,24 @@ public class ASUnitSprite extends Sprite {
             g.setColor(Color.RED);
             g.setFont(new Font("SansSerif", Font.BOLD, 10));
             g.drawString("H" + unit.heat, 8, 18);
+        }
+        if (!wreck && (unit.airborne || (unit.isQuadVee() && unit.vehicleMode))) {
+            // in the air: its height above the ground; a QuadVee in vehicle mode: "VEH"
+            String tag = unit.airborne ? ("\u25B2" + unit.heightAbove)
+                  : ASMessages.getString("ASUnitSprite.vehicleMode");
+            g.setFont(new Font("SansSerif", Font.BOLD, 11));
+            g.setColor(new Color(0, 0, 0, 160));
+            g.drawString(tag, 59, 19);
+            g.setColor(new Color(90, 220, 255));
+            g.drawString(tag, 58, 18);
+        }
+        if ((riders > 0) && !wreck) {
+            String tag = "+" + riders;                // infantry riding in / on it
+            g.setFont(new Font("SansSerif", Font.BOLD, 11));
+            g.setColor(new Color(0, 0, 0, 160));
+            g.drawString(tag, 59, 49);
+            g.setColor(new Color(140, 255, 140));
+            g.drawString(tag, 58, 48);
         }
         if (wreck) {
             g.setStroke(new BasicStroke(3));
@@ -274,7 +310,11 @@ public class ASUnitSprite extends Sprite {
 
     @Override
     protected int getSpritePriority() {
-        return 10;                      // over ECM halos, C3 lines and movement hexes
+        if (ghost) {
+            return 12;                  // where a unit is planning to go, over everything
+        }
+        // over ECM halos, C3 lines and movement hexes; wrecks under the units that are still fighting
+        return (unit.destroyed) ? 5 : 10;
     }
 
     @Override

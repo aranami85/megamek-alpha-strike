@@ -223,6 +223,7 @@ public class ChatLounge extends AbstractPhaseDisplay
     private final JButton butSaveList = new JButton(Messages.getString("ChatLounge.butSaveList"));
     private final JButton butPrintList = new JButton(Messages.getString("ChatLounge.butPrintList"));
     private final JButton butC3Groups = new JButton(ASMessages.getString("ASC3GroupDialog.button"));
+    private final JButton butASSettings = new JButton(ASMessages.getString("ASSettingsDialog.button"));
 
     /* Unit Table */
     private MekTable mekTable;
@@ -652,6 +653,16 @@ public class ChatLounge extends AbstractPhaseDisplay
         panUnitInfoGrid.add(butNames);
         panUnitInfoGrid.add(butPrintList);
         panUnitInfoGrid.add(butC3Groups);
+        panUnitInfoGrid.add(butASSettings);
+        butASSettings.setToolTipText(ASMessages.getString("ASSettingsDialog.buttonTip"));
+        butASSettings.addActionListener(e -> {
+            if (ASLobbySupport.isActive()) {
+                new ASSettingsDialog(clientgui.getFrame(), clientgui.getClient()).setVisible(true);
+            } else {
+                javax.swing.JOptionPane.showMessageDialog(clientgui.getFrame(),
+                      ASMessages.getString("ASSettingsDialog.onlyAS"));
+            }
+        });
         butC3Groups.setToolTipText(ASMessages.getString("ASC3GroupDialog.buttonTip"));
         butC3Groups.addActionListener(e -> new ASC3GroupDialog(clientgui.getFrame(), this).setVisible(true));
 

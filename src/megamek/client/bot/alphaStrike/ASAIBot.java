@@ -37,13 +37,12 @@ import java.util.List;
 import java.util.Random;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import megamek.common.alphaStrike.ASGame;
-import megamek.common.alphaStrike.play.ASTurn;
 import megamek.common.alphaStrike.play.ASBoard;
 import megamek.common.alphaStrike.play.ASEngine;
 import megamek.common.alphaStrike.play.ASEngine.AttackInfo;
+import megamek.common.alphaStrike.play.ASSituation;
 import megamek.common.alphaStrike.play.ASUnit;
 import megamek.common.Player;
 import megamek.common.enums.GamePhase;
@@ -95,7 +94,7 @@ public class ASAIBot extends ASScriptedBot {
             int mode = r.path("b").asInt();
             int facing = r.path("c").asInt();
             boolean legal = (unit != null) && ready.contains(unit)
-                  && engine.legalMoves(unit).stream().anyMatch(m -> (m.dest() == dest) && (m.mode() == mode));
+                  && engine.aiMoves(unit).stream().anyMatch(m -> (m.dest() == dest) && (m.mode() == mode));
             if (legal) {
                 ASBoard b = game.asBoard();
                 moveUnit(unit.getId(), dest % b.width, dest / b.width, mode, facing);
@@ -151,79 +150,36 @@ public class ASAIBot extends ASScriptedBot {
 
     /** Sends the whole situation to the AI and returns its answer (unit, a, b, c). */
     private JsonNode ask(ASGame game, List<ASUnit> ready, int phase) throws Exception {
-        ObjectNode msg = ASAIBridge.json().createObjectNode();
+        ObjectNode msg = decisionMessage(game, getLocalPlayerNumber(), phase, ready, true);
         msg.put("cmd", "decide");
         msg.put("bot", botType);
-        ASBoard b = game.asBoard();
-        msg.put("w", b.width);
-        msg.put("h", b.height);
-        ArrayNode hexes = msg.putArray("hexes");
-        for (int i = 0; i < b.n; i++) {
-            ArrayNode hx = hexes.addArray();
-            for (int v : b.hexRecord(i)) {
-                hx.add(v);
-            }
-        }
-        List<Integer> sides = game.sides();
-        ArrayNode units = msg.putArray("units");
-        for (ASUnit u : game.getUnits()) {
-            int side = sides.indexOf(game.sideOf(u));
-            if ((side < 0) || (side > 1)) {
-                continue;
-            }
-            ObjectNode o = units.addObject();
-            o.put("id", u.getId());
-            o.put("side", side);
-            ArrayNode spec = o.putArray("spec");
-            for (int v : new int[] { u.skill, u.pv, u.size, u.baseMove, u.baseJump, u.baseTmm, u.fullArmor,
-                  u.fullStructure, u.ov, u.flags, u.ht[0], u.ht[1], u.ht[2], u.jmps, u.jmpw }) {
-                spec.add(v);
-            }
-            o.putArray("dmg").add(u.baseDamage(0)).add(u.baseDamage(1)).add(u.baseDamage(2));
-            ArrayNode st = o.putArray("state");
-            int pos = (u.position == null) ? -1 : b.index(u.position);
-            for (int v : new int[] { pos, u.facing, u.armor, u.structure, u.moveIn, u.jumpIn, u.tmm, u.heat,
-                  u.shutdown ? 1 : 0, u.engineHits, u.fcHits, u.mpHits, u.weaponHits, u.armUsed ? 1 : 0,
-                  (u.destroyed || (u.position == null)) ? 1 : 0, u.doomed ? 1 : 0, u.moved ? 1 : 0, u.mode,
-                  u.acted ? 1 : 0, u.fired ? 1 : 0, u.ovUsed, u.incomingHeat, u.damageDealt, u.damageTaken,
-                  u.kills }) {
-                st.add(v);
-            }
-            List<Integer> crits = u.pendingCrits;
-            st.add(Math.min(crits.size(), 4));
-            for (int k = 0; k < 4; k++) {
-                st.add((k < crits.size()) ? crits.get(k) : 0);
-            }
-        }
-        // this turn's order of play (side per step) and which step we're at
-        ArrayNode order = msg.putArray("move_order");
-        List<ASTurn> turns = game.getTurnsList();
-        int first = -1;
-        int last = -1;
-        for (ASTurn t : turns) {
-            int s = sides.indexOf(game.sideOfPlayer(t.playerId()));
-            order.add(s);
-            if (first < 0) {
-                first = s;
-            }
-            last = s;
-        }
-        // initiative winner: moves last; in combat the loser shoots first
-        int winner = (phase == 0) ? last : ((first < 0) ? 0 : 1 - first);
-        msg.put("init_winner", Math.max(0, winner));
-        msg.put("move_step", Math.max(0, game.getTurnIndex()));
-        msg.put("turn", Math.max(1, game.getCurrentRound()));
-        msg.put("phase", phase);
-        msg.put("side", sides.indexOf(game.sideOfPlayer(getLocalPlayerNumber())));
-        ArrayNode rd = msg.putArray("ready");
-        for (ASUnit u : ready) {
-            rd.add(u.getId());
-        }
         msg.put("seed", 1.0 + seeds.nextInt(1_000_000));
-        if (phase == 1) {
-            msg.remove("move_order");
-            msg.putArray("move_order");
-        }
         return ASAIBridge.get().request(msg);
+    }
+
+    /**
+     * See {@link ASSituation#decisionMessage}.
+     *
+     * @param game     the game
+     * @param playerId the player deciding
+     * @param phase    0 = movement, 1 = combat
+     * @param ready    the player's units that can act now
+     * @param withMap  include the map
+     *
+     * @return the message
+     */
+    public static ObjectNode decisionMessage(ASGame game, int playerId, int phase, List<ASUnit> ready,
+          boolean withMap) {
+        return ASSituation.decisionMessage(game, playerId, phase, ready, withMap);
+    }
+
+    /**
+     * See {@link ASSituation#putSituation}.
+     *
+     * @param msg  the message
+     * @param game the game
+     */
+    public static void putSituation(ObjectNode msg, ASGame game) {
+        ASSituation.putSituation(msg, game);
     }
 }

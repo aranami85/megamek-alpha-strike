@@ -35,6 +35,7 @@ package megamek.common.alphaStrike.play;
 import megamek.common.alphaStrike.ASMessages;
 import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
@@ -54,6 +55,63 @@ public final class ASLobbySupport {
     public static final String LOBBY_TAG = "[Alpha Strike game]";
     /** Server chat text that tells clients to switch from the lobby to the Alpha Strike game window. */
     public static final String SWITCH_TAG = "[Alpha Strike: starting the battle]";
+    /** Server chat line with the game settings: SETTINGS_TAG rounds=15 order=back ... */
+    public static final String SETTINGS_TAG = "[Alpha Strike settings]";
+
+    private static volatile int settingsRounds = 15;
+    private static volatile boolean settingsFrontLoaded = false;
+    private static volatile java.util.Set<String> settingsOptions = java.util.Set.of();
+
+    /**
+     * The chat line that announces the settings (the tag and values first, then the same in words).
+     *
+     * @param rounds      game length (0 = until one side is destroyed)
+     * @param frontLoaded front loaded turn order for uneven forces
+     * @param options     the optional rules that are on (ASRules.OPTIONS keys)
+     *
+     * @return the line
+     */
+    public static String settingsLine(int rounds, boolean frontLoaded, java.util.Collection<String> options) {
+        String length = (rounds == 0) ? ASMessages.getString("ASLobbySupport.untilDestroyed")
+              : ASMessages.getString("ASLobbySupport.rounds", rounds);
+        String order = ASMessages.getString(frontLoaded ? "ASLobbySupport.frontLoaded" : "ASLobbySupport.backLoaded");
+        List<String> on = ASRules.OPTIONS.stream().filter(options::contains).toList();
+        String names = on.isEmpty() ? ASMessages.getString("ASLobbySupport.noOptions")
+              : String.join(", ", on.stream().map(o -> ASMessages.getString("ASRules.option." + o)).toList());
+        return SETTINGS_TAG + " rounds=" + rounds + " order=" + (frontLoaded ? "front" : "back") + " options="
+              + (on.isEmpty() ? "none" : String.join(",", on)) + " - "
+              + ASMessages.getString("ASLobbySupport.settingsWords", length, order, names);
+    }
+
+    /**
+     * Remembers the settings from an announcement line (clients call this for every chat line that has the tag).
+     *
+     * @param message the chat line
+     */
+    public static void readSettings(String message) {
+        java.util.regex.Matcher r = java.util.regex.Pattern.compile("rounds=(\\d+)").matcher(message);
+        if (r.find()) {
+            settingsRounds = Integer.parseInt(r.group(1));
+        }
+        settingsFrontLoaded = message.contains("order=front");
+        java.util.regex.Matcher o = java.util.regex.Pattern.compile("options=([a-z0-9,]+)").matcher(message);
+        settingsOptions = o.find() ? java.util.Set.of(o.group(1).split(",")) : java.util.Set.of();
+    }
+
+    /** The optional rules last announced in the lobby (ASRules.OPTIONS keys). */
+    public static java.util.Set<String> settingsOptions() {
+        return settingsOptions;
+    }
+
+    /** The game length last announced in the lobby (0 = until one side is destroyed). */
+    public static int settingsRounds() {
+        return settingsRounds;
+    }
+
+    /** True if front loaded turn order was last announced in the lobby. */
+    public static boolean settingsFrontLoaded() {
+        return settingsFrontLoaded;
+    }
 
     private static volatile boolean active;
 

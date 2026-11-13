@@ -35,15 +35,27 @@ package megamek.common.alphaStrike.play;
 import java.io.Serializable;
 
 /**
- * What a player sends to the server for one unit: a move (hex x/y, movement mode, facing) or an attack (target id or
- * -1 for "no attack", physical or weapon, overheat, and a target for its rear-firing (REAR) weapons or -1).
+ * What a player sends to the server for one unit: a move (hex x/y, movement mode, facing, and the "air" choice: a
+ * VTOL's height, a WiGE in the air or not, a QuadVee's mode - see ASEngine.legalMoves; -1 = as the AI bots) or an
+ * attack (target id or -1 for "no attack", physical or weapon, overheat, and a target for its rear-firing (REAR)
+ * weapons or -1).
  */
 public record ASOrder(int unitId, boolean isMove, int x, int y, int mode, int facing, int targetId, boolean physical,
-      int overheat, int rearTargetId) implements Serializable {
+      int overheat, int rearTargetId, int air) implements Serializable {
 
-    /** A move order: where to, movement mode and facing. */
+    /** A move order: where to, movement mode and facing (the air choice as the AI bots make it). */
     public static ASOrder move(int unitId, int x, int y, int mode, int facing) {
-        return new ASOrder(unitId, true, x, y, mode, facing, -1, false, 0, -1);
+        return move(unitId, x, y, mode, facing, -1);
+    }
+
+    /**
+     * A move order with an air choice.
+     *
+     * @param air VTOL height above the ground at the end (0 = land), WiGE 1 = in the air, QuadVee 1 = vehicle mode;
+     *            -1 = as the AI bots
+     */
+    public static ASOrder move(int unitId, int x, int y, int mode, int facing, int air) {
+        return new ASOrder(unitId, true, x, y, mode, facing, -1, false, 0, -1, air);
     }
 
     /** An attack order (targetId -1 = no attack). */
@@ -53,6 +65,6 @@ public record ASOrder(int unitId, boolean isMove, int x, int y, int mode, int fa
 
     /** An attack order plus a target for the rear-firing (REAR) weapons (-1 = none). */
     public static ASOrder attack(int unitId, int targetId, boolean physical, int overheat, int rearTargetId) {
-        return new ASOrder(unitId, false, 0, 0, 0, 0, targetId, physical, overheat, rearTargetId);
+        return new ASOrder(unitId, false, 0, 0, 0, 0, targetId, physical, overheat, rearTargetId, -1);
     }
 }

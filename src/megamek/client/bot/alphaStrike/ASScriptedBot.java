@@ -80,7 +80,7 @@ public class ASScriptedBot extends ASClient {
             @Override
             public void gamePhaseChange(GamePhaseChangeEvent e) {
                 GamePhase p = e.getNewPhase();
-                if (p.isReport() || p.isVictory() || p.isDeployment()) {   // (bots keep the automatic set-up)
+                if (p.isReport() || p.isVictory()) {
                     sendDone(true);
                 }
             }
@@ -104,7 +104,9 @@ public class ASScriptedBot extends ASClient {
                 return;
             }
             ASEngine engine = new ASEngine(game, () -> 1 + rng.nextInt(6));
-            if (game.getPhase().isMovement()) {
+            if (game.getPhase().isDeployment()) {
+                chooseDeployment(game, engine, ready);
+            } else if (game.getPhase().isMovement()) {
                 chooseMove(game, engine, ready);
             } else if (game.getPhase().isFiring()) {
                 chooseAttack(game, engine, ready);
@@ -114,6 +116,49 @@ public class ASScriptedBot extends ASClient {
         } finally {
             busy = false;
         }
+    }
+
+    /**
+     * Places one unit that isn't on the map yet: the slowest first (they need the best spots up front), in a hex of
+     * the zone as close to the enemy as the zone allows, at least 2 hexes from friends when it can, facing the middle.
+     *
+     * @param game   the game
+     * @param engine the rules
+     * @param ready  the units that may be placed now
+     */
+    protected void chooseDeployment(ASGame game, ASEngine engine, List<ASUnit> ready) {
+        ASUnit unit = ready.get(0);
+        for (ASUnit u : ready) {
+            if (u.groundInches() < unit.groundInches()) {
+                unit = u;
+            }
+        }
+        ASBoard b = game.asBoard();
+        int side = game.sideOf(unit);
+        int center = ((b.height / 2) * b.width) + (b.width / 2);
+        int best = -1;
+        double bestScore = Double.NEGATIVE_INFINITY;
+        for (int i = 0; i < b.n; i++) {
+            if (!engine.canDeployAt(unit, i)) {
+                continue;
+            }
+            int nearestFriend = Integer.MAX_VALUE;
+            for (ASUnit f : game.getUnits()) {
+                if ((f.position != null) && (game.sideOf(f) == side)) {
+                    nearestFriend = Math.min(nearestFriend, b.distance(i, b.index(f.position)));
+                }
+            }
+            double score = -b.distance(i, center) + ((nearestFriend >= 2) ? 10 : 0) + rng.nextDouble();
+            if (score > bestScore) {
+                bestScore = score;
+                best = i;
+            }
+        }
+        if (best < 0) {
+            LOGGER.error("No free hex to place {}", unit);
+            return;
+        }
+        moveUnit(unit.getId(), best % b.width, best / b.width, ASUnit.STAND, engine.faceCenter(best));
     }
 
     /** Picks and sends one move for one of the units that may move now. */
@@ -129,7 +174,7 @@ public class ASScriptedBot extends ASClient {
         MoveOption best = null;
         int bestFacing = unit.facing;
         double bestScore = -1e18;
-        for (MoveOption m : engine.legalMoves(unit)) {
+        for (MoveOption m : engine.aiMoves(unit)) {
             double[] fs = scoreHex(game, engine, unit, m.dest(), m.mode());
             double score = fs[1] + rng.nextDouble() * 0.01;
             if (score > bestScore) {

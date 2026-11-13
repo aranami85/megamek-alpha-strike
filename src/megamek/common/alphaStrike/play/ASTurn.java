@@ -38,8 +38,8 @@ import megamek.common.game.IGame;
 import megamek.common.game.InGameObject;
 
 /**
- * One step of a phase: the given player moves (Movement Phase) or attacks with (Combat Phase) ONE of their units that
- * hasn't acted yet. Alpha Strike alternates sides unit by unit [ASCE p. 32, 40].
+ * One step of a phase: the given player places (Deployment Phase), moves (Movement Phase) or attacks with (Combat
+ * Phase) ONE of their units that hasn't acted yet. Alpha Strike alternates sides unit by unit [ASCE p. 32, 40].
  */
 public class ASTurn extends AbstractPlayerTurn {
 
@@ -50,12 +50,13 @@ public class ASTurn extends AbstractPlayerTurn {
 
     @Override
     public boolean isValidEntity(InGameObject unit, IGame game) {
-        if (!(unit instanceof ASUnit u) || (u.getOwnerId() != playerId()) || !u.alive() || (u.position == null)) {
+        if (!(unit instanceof ASUnit u) || (u.getOwnerId() != playerId()) || !u.alive()) {
             return false;
         }
         return switch (game.getPhase()) {
-            case MOVEMENT -> !u.moved;
-            case FIRING -> !u.acted;
+            case DEPLOYMENT -> u.position == null;              // still has to be placed
+            case MOVEMENT -> (u.position != null) && !u.moved;
+            case FIRING -> (u.position != null) && !u.acted;
             default -> false;
         };
     }

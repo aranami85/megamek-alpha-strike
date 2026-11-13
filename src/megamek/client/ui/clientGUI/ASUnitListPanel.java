@@ -49,6 +49,7 @@ import javax.swing.BorderFactory;
 import javax.swing.BoxLayout;
 import javax.swing.DefaultListCellRenderer;
 import javax.swing.DefaultListModel;
+import javax.swing.GrayFilter;
 import javax.swing.ImageIcon;
 import javax.swing.JLabel;
 import javax.swing.JList;
@@ -185,14 +186,25 @@ public class ASUnitListPanel extends JPanel {
               units.size(), pv);
     }
 
-    /** What the unit has done this phase: "to move", "moved (sprint)", "to fire", "fired", "held fire". */
+    /** What the unit has done this phase: "to place", "to move", "moved (sprint)", "to fire", "fired"... */
     private String status(ASUnit u) {
+        String text = statusText(u);
+        if (!u.destroyed && u.aboard() && (game != null) && (game.getUnit(u.carrierId()) != null)) {
+            text += ASMessages.getString("ASUnitListPanel.aboard", game.getUnit(u.carrierId()).name);
+        }
+        return text;
+    }
+
+    private String statusText(ASUnit u) {
         if (u.destroyed) {
             return ASMessages.getString("ASUnitListPanel.destroyed");
         }
         if (u.doomed) {                 // killed this turn: still on the map until the End Phase
             return ASMessages.getString((phase.isFiring() && !u.acted) ? "ASUnitListPanel.destroyedFiresBack"
                   : "ASUnitListPanel.destroyed");
+        }
+        if (phase.isDeployment()) {
+            return ASMessages.getString((u.position == null) ? "ASUnitListPanel.toPlace" : "ASUnitListPanel.placed");
         }
         if (phase.isMovement()) {
             return u.moved ? ASMessages.getString("ASUnitListPanel.moved", ASUnit.modeName(u.mode))
@@ -215,9 +227,14 @@ public class ASUnitListPanel extends JPanel {
             ASUnit u = (ASUnit) value;
             Player owner = (game == null) ? null : game.getPlayer(u.getOwnerId());
             BufferedImage pic = ASUnitImages.imageFor(u, owner);
-            label.setIcon((pic == null) ? null : new ImageIcon(pic.getScaledInstance(42, 36, Image.SCALE_SMOOTH)));
             boolean dead = u.destroyed || u.doomed;
-            boolean done = (phase.isMovement() && u.moved) || (phase.isFiring() && u.acted) || dead;
+            boolean placed = phase.isDeployment() && (u.position != null);
+            boolean done = (phase.isMovement() && u.moved) || (phase.isFiring() && u.acted) || dead || placed;
+            Image icon = (pic == null) ? null : pic.getScaledInstance(42, 36, Image.SCALE_SMOOTH);
+            if ((icon != null) && placed) {
+                icon = GrayFilter.createDisabledImage(icon);        // already on the map: greyed out
+            }
+            label.setIcon((icon == null) ? null : new ImageIcon(icon));
             String nameStyle = done ? " style='color:#8a8a8a'" : "";
             String heat = (u.heat > 0) ? ASMessages.getString("ASUnitListPanel.heat", u.heat) : "";
             String row = ASMessages.getString("ASUnitListPanel.row", u.armor, u.fullArmor, u.structure,

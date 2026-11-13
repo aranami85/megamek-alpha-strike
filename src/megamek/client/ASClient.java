@@ -138,7 +138,21 @@ public class ASClient extends AbstractClient {
 
     /** Move a unit: hex x/y, movement mode (ASUnit.STAND...), facing 0-5. */
     public void moveUnit(int unitId, int x, int y, int mode, int facing) {
-        send(new Packet(PacketCommand.ENTITY_MOVE, ASOrder.move(unitId, x, y, mode, facing)));
+        moveUnit(unitId, x, y, mode, facing, -1);
+    }
+
+    /**
+     * Move a unit with an air choice (VTOL height, WiGE in the air, QuadVee mode; -1 = as the AI bots).
+     *
+     * @param unitId the unit
+     * @param x      hex x
+     * @param y      hex y
+     * @param mode   movement mode (ASUnit.STAND...)
+     * @param facing facing 0-5
+     * @param air    see ASEngine.legalMoves
+     */
+    public void moveUnit(int unitId, int x, int y, int mode, int facing, int air) {
+        send(new Packet(PacketCommand.ENTITY_MOVE, ASOrder.move(unitId, x, y, mode, facing, air)));
     }
 
     /** Attack with a unit; targetId -1 = no attack this turn. */

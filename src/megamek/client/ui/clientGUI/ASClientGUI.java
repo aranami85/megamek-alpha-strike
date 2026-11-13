@@ -64,7 +64,7 @@ import megamek.client.ui.clientGUI.boardview.sprite.alphaStrike.ASC3LinkSprite;
 import megamek.client.ui.clientGUI.boardview.sprite.alphaStrike.ASEcmSprite;
 import megamek.client.ui.clientGUI.boardview.sprite.alphaStrike.ASUnitSprite;
 import megamek.client.ui.clientGUI.boardview.toolTip.BoardViewTooltipProvider;
-import megamek.client.ui.panels.alphaStrike.ASCardPanel;
+import megamek.client.ui.panels.alphaStrike.ASDamageCardPanel;
 import megamek.client.ui.widget.MegaMekButton;
 import megamek.common.Player;
 import megamek.common.alphaStrike.ASGame;
@@ -100,11 +100,12 @@ public class ASClientGUI extends AbstractClientGUI {
     private static final MMLogger LOGGER = MMLogger.create(ASClientGUI.class);
 
     private final ASClient client;
+    private final MegaMekController controller;
     private final Game bvGame = new Game();
     private BoardView bv;
     private final List<Sprite> currentSprites = new ArrayList<>();
     private final JPanel clientGuiPanel = new JPanel(new BorderLayout());
-    private final ASCardPanel cardPanel = new ASCardPanel();
+    private final ASDamageCardPanel cardPanel = new ASDamageCardPanel();
     private final JLabel unitStatus = new JLabel(" ");
     private final JEditorPane log = new JEditorPane("text/html", "");
     private final JLabel statusBar = new JLabel(" ");
@@ -124,6 +125,8 @@ public class ASClientGUI extends AbstractClientGUI {
     private int plannedMode = -1;
     private int plannedFacing;
     private boolean jumpMode;
+    /** The air choice for the planned move or placement (VTOL height, WiGE up/down, QuadVee mode); -1 = automatic. */
+    private int plannedAir = -1;
     private int targetId = -1;
     private int rearTargetId = -1;      // target for the REAR weapons (-1 = none)
     private boolean physical;
@@ -142,6 +145,7 @@ public class ASClientGUI extends AbstractClientGUI {
     public ASClientGUI(ASClient client, MegaMekController controller) {
         super(client);
         this.client = client;
+        this.controller = controller;
     }
 
     @Override
@@ -164,6 +168,10 @@ public class ASClientGUI extends AbstractClientGUI {
         super.initialize();
         frame.setTitle(msg("ASClientGUI.title", client.getName()));
         frame.setJMenuBar(menuBar);
+        menuBar.addActionListener(this::menuAction);
+        addRestartToFileMenu();
+        menuBar.add(aiMenu());
+        setMenuPhase(game().getPhase());
         frame.getContentPane().setLayout(new BorderLayout());
         frame.getContentPane().add(clientGuiPanel, BorderLayout.CENTER);
         try {
@@ -250,7 +258,7 @@ public class ASClientGUI extends AbstractClientGUI {
             @Override
             public void gamePhaseChange(GamePhaseChangeEvent e) {
                 SwingUtilities.invokeLater(() -> {
-                    menuBar.setPhase(e.getNewPhase());
+                    setMenuPhase(e.getNewPhase());
                     resetPlan();
                     refresh();
                 });
@@ -280,12 +288,7 @@ public class ASClientGUI extends AbstractClientGUI {
             @Override
             public void gameBoardNew(GameBoardNewEvent e) {
                 SwingUtilities.invokeLater(() -> {
-                    bvGame.setBoard(0, e.getNewBoard());
-                    // MegaMek only resizes the map's scroll area when you zoom: do it now, or the map is stuck at
-                    // the window's size (can't scroll, and old pictures stay on screen until you zoom)
-                    bv.updateBoard();
-                    bv.getPanel().revalidate();
-                    bv.getPanel().repaint();
+                    syncBoard();
                     refresh();
                 });
             }
@@ -318,9 +321,106 @@ public class ASClientGUI extends AbstractClientGUI {
     public void clearChatBox() {
     }
 
+    /** File - Save Game (and the "save first?" question when the window closes): pick a file, the host saves it. */
     @Override
     protected boolean saveGame() {
+        if (game().getPhase().isVictory()) {
+            return true;                  // nothing left to save (the game record is already written)
+        }
+        java.io.File dir = megamek.common.alphaStrike.play.ASSaveFile.SAVE_DIR;
+        javax.swing.JFileChooser fc = new javax.swing.JFileChooser(dir.exists() ? dir : null);
+        fc.setDialogTitle(msg("ASClientGUI.menu.saveTitle"));
+        fc.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter(msg("ASClientGUI.menu.saves"),
+              "asgame"));
+        fc.setSelectedFile(new java.io.File(dir, "battle " + java.time.LocalDateTime.now().format(
+              java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH-mm")) + ".asgame"));
+        if ((fc.showSaveDialog(frame) != javax.swing.JFileChooser.APPROVE_OPTION) || (fc.getSelectedFile() == null)) {
+            return false;
+        }
+        client.sendChat("/assave " + fc.getSelectedFile().getAbsolutePath());
         return true;
+    }
+
+    /** Updates the menus for a new phase; Load Game and Quick Load stay on during the battle. */
+    private void setMenuPhase(GamePhase phase) {
+        menuBar.setPhase(phase);
+        javax.swing.JMenu file = menuBar.getMenu(0);
+        for (int i = 0; i < file.getItemCount(); i++) {
+            javax.swing.JMenuItem item = file.getItem(i);
+            if ((item != null) && (ClientGUI.FILE_GAME_LOAD.equals(item.getActionCommand())
+                  || ClientGUI.FILE_GAME_QUICK_LOAD.equals(item.getActionCommand()))) {
+                item.setEnabled(true);
+            }
+        }
+    }
+
+    /**
+     * File - Load Game during the battle: pick a save (Alpha Strike or MegaMek), then this battle closes (its server
+     * too, if you host it) and the save is loaded as from the main menu.
+     */
+    private void loadGame() {
+        javax.swing.JFileChooser fc = new javax.swing.JFileChooser(megamek.common.alphaStrike.play.ASSaveFile.SAVE_DIR);
+        fc.setDialogTitle(msg("ASClientGUI.menu.loadTitle"));
+        fc.setFileFilter(new javax.swing.filechooser.FileFilter() {
+            @Override
+            public boolean accept(java.io.File f) {
+                String name = f.getName();
+                return f.isDirectory() || name.endsWith(megamek.common.alphaStrike.play.ASSaveFile.SAVE_EXT)
+                      || name.endsWith(megamek.MMConstants.SAVE_FILE_EXT)
+                      || name.endsWith(megamek.MMConstants.SAVE_FILE_GZ_EXT);
+            }
+
+            @Override
+            public String getDescription() {
+                return msg("ASClientGUI.menu.loadFiles");
+            }
+        });
+        if ((fc.showOpenDialog(frame) != javax.swing.JFileChooser.APPROVE_OPTION) || (fc.getSelectedFile() == null)) {
+            return;
+        }
+        java.io.File file = fc.getSelectedFile();
+        leaveAndThen(mmg -> mmg.loadGameFile(file));
+    }
+
+    /**
+     * Closes this battle (after asking) and then runs something in the main menu.
+     *
+     * @param then what to do once the main menu is back
+     */
+    private void leaveAndThen(java.util.function.Consumer<MegaMekGUI> then) {
+        int ok = javax.swing.JOptionPane.showConfirmDialog(frame, msg("ASClientGUI.menu.loadSure"),
+              msg("ASClientGUI.menu.loadTitle"), javax.swing.JOptionPane.OK_CANCEL_OPTION,
+              javax.swing.JOptionPane.WARNING_MESSAGE);
+        if (ok != javax.swing.JOptionPane.OK_OPTION) {
+            return;
+        }
+        MegaMekController ctl = (controller != null) ? controller : MegaMekGUI.getKeyDispatcher();
+        if ((ctl != null) && (ctl.megaMekGUI != null)) {
+            MegaMekGUI mmg = ctl.megaMekGUI;
+            ctl.setPostUnlaunchAction(() -> then.accept(mmg));
+        }
+        client.die();
+        die();
+    }
+
+    /** The File menu items that MegaMek's game window would handle: save, load, quick save / load. */
+    private void menuAction(java.awt.event.ActionEvent e) {
+        switch (e.getActionCommand()) {
+            case ClientGUI.FILE_GAME_SAVE -> saveGame();
+            case ClientGUI.FILE_GAME_LOAD -> loadGame();
+            case ClientGUI.FILE_GAME_QUICK_LOAD -> leaveAndThen(MegaMekGUI::quickLoadGame);
+            case ClientGUI.FILE_GAME_QUICK_SAVE -> client.sendChat("/assave "
+                  + megamek.common.alphaStrike.play.ASSaveFile.QUICKSAVE.getAbsolutePath());
+            case ClientGUI.FILE_GAME_SAVE_SERVER -> {
+                String name = (String) javax.swing.JOptionPane.showInputDialog(frame,
+                      msg("ASClientGUI.menu.saveAs"), msg("ASClientGUI.menu.saveTitle"),
+                      javax.swing.JOptionPane.QUESTION_MESSAGE, null, null, "battle");
+                if ((name != null) && !name.isBlank()) {
+                    client.sendChat("/assave " + megamek.common.alphaStrike.play.ASSaveFile.safeName(name));
+                }
+            }
+            default -> { }
+        }
     }
 
     // --- state helpers -----------------------------------------------------------------------------
@@ -333,19 +433,17 @@ public class ASClientGUI extends AbstractClientGUI {
         return (selectedUnit < 0) ? null : game().getUnit(selectedUnit);
     }
 
-    private boolean iAmDone() {
-        Player me = client.getLocalPlayer();
-        return (me == null) || me.isDone();
-    }
-
-    /** Deployment Phase: one of my units that I may still move around. */
-    private boolean canPlace(ASUnit u) {
-        return (u != null) && game().getPhase().isDeployment() && !iAmDone() && u.alive()
-              && (u.getOwnerId() == client.getLocalPlayerNumber()) && (u.position != null);
-    }
-
-    private void placeAt(ASUnit u, Coords c, int facing) {
-        client.moveUnit(u.getId(), c.getX(), c.getY(), ASUnit.STAND, Math.floorMod(facing, 6));
+    /** Deployment Phase: sends the planned placement of the selected unit (its turn then passes on). */
+    private void sendPlacement() {
+        ASUnit sel = selected();
+        if ((sel == null) || (plannedDest == null)) {
+            return;
+        }
+        client.moveUnit(sel.getId(), plannedDest.getX(), plannedDest.getY(), ASUnit.STAND,
+              Math.floorMod(plannedFacing, 6), plannedAir);
+        selectedUnit = -1;
+        resetPlan();
+        refresh();
     }
 
     private boolean isEligible(ASUnit u) {
@@ -356,6 +454,7 @@ public class ASClientGUI extends AbstractClientGUI {
         plannedDest = null;
         plannedMode = -1;
         jumpMode = false;
+        plannedAir = -1;
         targetId = -1;
         rearTargetId = -1;
         physical = false;
@@ -403,6 +502,9 @@ public class ASClientGUI extends AbstractClientGUI {
         if (bv == null) {
             return;
         }
+        if (bvGame.getBoard(0) != game().getBoard(0)) {
+            syncBoard();          // the map view missed the board (only the background showed): catch up now
+        }
         if (game().getPhase().usesTurns() && myTurn() && (selected() == null)) {
             autoSelect();
         }
@@ -412,6 +514,19 @@ public class ASClientGUI extends AbstractClientGUI {
         if (unitList != null) {
             unitList.update(game(), client.getLocalPlayerNumber(), (viewedUnit >= 0) ? viewedUnit : selectedUnit);
         }
+    }
+
+    /** Shows the game's current board in the map view. */
+    private void syncBoard() {
+        if (bv == null) {
+            return;
+        }
+        bvGame.setBoard(0, game().getBoard(0));
+        // MegaMek only resizes the map's scroll area when you zoom: do it now, or the map is stuck at the window's
+        // size (can't scroll, and old pictures stay on screen until you zoom)
+        bv.updateBoard();
+        bv.getPanel().revalidate();
+        bv.getPanel().repaint();
     }
 
     private void addChat(String message) {
@@ -475,13 +590,14 @@ public class ASClientGUI extends AbstractClientGUI {
             }
         }
         // deployment strip
-        if (phase.isDeployment() && !iAmDone()) {
+        if (phase.isDeployment() && myTurn()) {
             int side = game().sideOfPlayer(client.getLocalPlayerNumber());
             ASBoard b = game().asBoard();
             ASEngine eng = engine();
+            ASUnit placing = selected();
             java.util.Set<Coords> zone = new java.util.HashSet<>();
             for (int i = 0; i < b.n; i++) {
-                if (eng.canDeployAt(side, i)) {
+                if ((placing != null) ? eng.canDeployAt(placing, i) : eng.canDeployAt(side, i)) {
                     zone.add(b.coords(i));
                 }
             }
@@ -498,7 +614,7 @@ public class ASClientGUI extends AbstractClientGUI {
         // movement envelope
         if ((sel != null) && phase.isMovement() && isEligible(sel)) {
             Map<Coords, Color> colors = new HashMap<>();
-            for (MoveOption m : engine().legalMoves(sel)) {
+            for (MoveOption m : plannedMoves(sel)) {
                 boolean isJump = m.mode() == ASUnit.JUMP;
                 if ((isJump != jumpMode) && (m.mode() != ASUnit.STAND)) {
                     continue;
@@ -523,13 +639,28 @@ public class ASClientGUI extends AbstractClientGUI {
                 currentSprites.add(new MovementEnvelopeSprite(bv, e.getValue(), e.getKey(), edges));
             }
         }
+        if (phase.isDeployment() && (sel != null) && (sel.position == null) && (plannedDest != null)) {
+            ASUnitSprite placing = new ASUnitSprite(bv, sel, game().getPlayer(sel.getOwnerId()), plannedDest,
+                  plannedFacing, false);
+            placing.setSelected(true);
+            currentSprites.add(placing);      // the unit being placed, shown where it will go
+        }
         for (ASUnit u : game().getUnits()) {
             if (u.position == null) {
                 continue;
             }
             Player owner = game().getPlayer(u.getOwnerId());
             boolean planned = (u.getId() == selectedUnit) && (plannedDest != null);
+            if (u.aboard()) {                         // riders aren't on the map: only where they'd get off
+                if (planned && !plannedDest.equals(u.position)) {
+                    ASUnitSprite ghost = new ASUnitSprite(bv, u, owner, plannedDest, plannedFacing, true);
+                    ghost.setSelected(true);
+                    currentSprites.add(ghost);
+                }
+                continue;
+            }
             ASUnitSprite s = new ASUnitSprite(bv, u, owner, u.position, u.facing, false);
+            s.setRiders(engine().passengers(u).size());
             s.setSelected((u.getId() == selectedUnit) && !planned);
             s.setViewed((u.getId() == viewedUnit) && (u.getId() != selectedUnit));
             s.setDone((phase.isMovement() && u.moved) || (phase.isFiring() && u.acted));
@@ -562,10 +693,12 @@ public class ASClientGUI extends AbstractClientGUI {
         sel.getElement().setCurrentArmor(sel.armor);
         sel.getElement().setCurrentStructure(sel.structure);
         String key = sel.getId() + ":" + sel.armor + ":" + sel.structure + ":" + sel.heat + ":" + sel.engineHits
-              + ":" + sel.fcHits + ":" + sel.mpHits + ":" + sel.weaponHits;
+              + ":" + sel.fcHits + ":" + sel.mpHits + ":" + sel.weaponHits + ":" + sel.moveIn + ":" + sel.jumpIn + ":"
+              + sel.tmm + ":" + sel.stunned + ":" + sel.motiveHits + ":" + sel.shutdown + ":" + sel.doomed + ":"
+              + sel.destroyed;
         if (!key.equals(shownCardKey)) {              // only redraw the card when something on it changed
             shownCardKey = key;
-            cardPanel.setASElement(sel.getElement());
+            cardPanel.setUnit(sel);
             cardPanel.setVisible(true);
             repaintAll();
         }
@@ -575,6 +708,17 @@ public class ASClientGUI extends AbstractClientGUI {
             sb.append("<br>").append(msg("ASClientGUI.status.crits", sel.engineHits, sel.fcHits, sel.mpHits,
                   sel.weaponHits));
         }
+        if (sel.isFlyer()) {
+            sb.append("<br>").append(sel.airborne ? msg("ASClientGUI.status.flying", sel.heightAbove)
+                  : msg("ASClientGUI.status.landed"));
+        } else if (sel.isQuadVee()) {
+            sb.append("<br>").append(sel.vehicleMode ? msg("ASClientGUI.status.qvVehicle",
+                  ((sel.kind & ASUnit.K_QV_T) != 0) ? "tracked" : "wheeled") : msg("ASClientGUI.status.qvMek"));
+        }
+        if ((sel.motiveHits > 0) || (sel.stunned > 0)) {
+            sb.append("<br>").append(msg("ASClientGUI.status.vehicle", sel.motiveHits,
+                  (sel.stunned > 0) ? msg("ASClientGUI.status.stunned") : ""));
+        }
         sb.append("<br>").append(msg("ASClientGUI.status.move", sel.groundInches(),
               (sel.jumpIn > 0) ? msg("ASClientGUI.status.jump", sel.jumpIn) : "", sel.tmm));
         String c3 = engine().c3Status(sel);
@@ -582,6 +726,53 @@ public class ASClientGUI extends AbstractClientGUI {
             sb.append("<br>").append(c3);
         }
         unitStatus.setText(sb.append("</html>").toString());
+    }
+
+    /** File - Restart battle from deployment (works during the battle and after it is over). */
+    private void addRestartToFileMenu() {
+        javax.swing.JMenuItem restart = new javax.swing.JMenuItem(msg("ASClientGUI.menu.restart"));
+        restart.addActionListener(e -> {
+            int ok = javax.swing.JOptionPane.showConfirmDialog(frame, msg("ASClientGUI.menu.restartSure"),
+                  msg("ASClientGUI.menu.restart"), javax.swing.JOptionPane.OK_CANCEL_OPTION);
+            if (ok == javax.swing.JOptionPane.OK_OPTION) {
+                client.sendChat("/asrestart");
+            }
+        });
+        javax.swing.JMenu file = menuBar.getMenu(0);
+        file.addSeparator();
+        file.add(restart);
+    }
+
+    /** The "AI" menu: the AI prediction report. */
+    private javax.swing.JMenu aiMenu() {
+        javax.swing.JMenu menu = new javax.swing.JMenu(msg("ASClientGUI.menu"));
+        javax.swing.JMenuItem report = new javax.swing.JMenuItem(msg("ASClientGUI.menu.report"));
+        report.addActionListener(e -> {
+            client.sendChat("/asrecord");             // write the record so far, then read the newest one
+            javax.swing.Timer t = new javax.swing.Timer(1500, ev -> {
+                java.io.File rec = megamek.client.ui.dialogs.ASPredictionDialog.newestRecord();
+                if (rec == null) {
+                    javax.swing.JOptionPane.showMessageDialog(frame, msg("ASClientGUI.menu.noRecord"));
+                } else {
+                    new megamek.client.ui.dialogs.ASPredictionDialog(frame, rec).setVisible(true);
+                }
+            });
+            t.setRepeats(false);
+            t.start();
+        });
+        javax.swing.JMenuItem older = new javax.swing.JMenuItem(msg("ASClientGUI.menu.reportFile"));
+        older.addActionListener(e -> {
+            javax.swing.JFileChooser fc = new javax.swing.JFileChooser(
+                  megamek.common.alphaStrike.play.ASSaveFile.RECORD_DIR);
+            fc.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter(msg("ASClientGUI.menu.records"),
+                  "asrec"));
+            if (fc.showOpenDialog(frame) == javax.swing.JFileChooser.APPROVE_OPTION) {
+                new megamek.client.ui.dialogs.ASPredictionDialog(frame, fc.getSelectedFile()).setVisible(true);
+            }
+        });
+        menu.add(report);
+        menu.add(older);
+        return menu;
     }
 
     /** Repaint the whole window (and the map) after the side panel changed, so nothing stale stays on screen. */
@@ -627,16 +818,25 @@ public class ASClientGUI extends AbstractClientGUI {
                 statusBar.setText(msg("ASClientGUI.movementWaiting", waiting));
             } else if (sel == null) {
                 statusBar.setText(msg("ASClientGUI.movementPick"));
+            } else if ((plannedDest == null) && sel.aboard()) {
+                ASUnit carrier = game().getUnit(sel.carrierId());
+                statusBar.setText(msg("ASClientGUI.movementAboard", sel.name, (carrier == null) ? "?" : carrier.name));
             } else if (plannedDest == null) {
                 statusBar.setText(msg(jumpMode ? "ASClientGUI.movementWhereJump" : "ASClientGUI.movementWhere",
                       sel.name));
+            } else if (!sel.aboard() && (rideHere(sel, plannedDest) != null)) {
+                statusBar.setText(msg("ASClientGUI.movementBoard", sel.name, rideHere(sel, plannedDest).name));
             } else {
                 String sprintNote = (plannedMode == ASUnit.SPRINT) ? msg("ASClientGUI.noAttacks") : "";
+                if (willCrash(sel)) {
+                    sprintNote += msg("ASClientGUI.crashWarning");
+                }
                 statusBar.setText(msg("ASClientGUI.movementPlanned", sel.name, ASUnit.modeName(plannedMode),
                       hexName(plannedDest), facingName(plannedFacing), sprintNote));
             }
             button(msg("ASClientGUI.button.nextUnit"), this::selectNext, mine);
-            boolean canJump = (sel != null) && (sel.jumpIn > 0);
+            airButtons(sel, mine);
+            boolean canJump = (sel != null) && (sel.jumpNow() > 0) && (airChoice(sel) != 1);
             button(msg(jumpMode ? "ASClientGUI.button.jumpOn" : "ASClientGUI.button.jumpOff"), () -> {
                 jumpMode = !jumpMode;
                 plannedDest = null;
@@ -664,7 +864,9 @@ public class ASClientGUI extends AbstractClientGUI {
             }
             boolean hasPhysical = (sel != null) && (targetId >= 0) && (attackFor(sel, targetId, true) != null);
             button(msg("ASClientGUI.button.nextUnit"), this::selectNext, mine);
-            button(msg(physical ? "ASClientGUI.button.physicalOn" : "ASClientGUI.button.physicalOff"), () -> {
+            String physicalKey = ((sel != null) && sel.isInfantry()) ? "ASClientGUI.button.antiMek"
+                  : "ASClientGUI.button.physical";
+            button(msg(physicalKey + (physical ? "On" : "Off")), () -> {
                 physical = !physical;
                 overheat = 0;
                 refresh();
@@ -682,23 +884,22 @@ public class ASClientGUI extends AbstractClientGUI {
             button(msg("ASClientGUI.button.fire"), () -> sendAttack(false), mine && ((info != null)
                   || (rearInfo != null)));
         } else if (phase.isDeployment()) {
-            boolean done = iAmDone();
-            if (done) {
-                statusBar.setText(msg("ASClientGUI.deploymentWaiting"));
-            } else if (!canPlace(sel)) {
+            boolean planned = mine && (sel != null) && (plannedDest != null);
+            if (!mine) {
+                statusBar.setText(msg("ASClientGUI.deploymentWaiting", waiting));
+            } else if (sel == null) {
                 statusBar.setText(msg("ASClientGUI.deploymentPick"));
+            } else if (plannedDest == null) {
+                statusBar.setText(msg("ASClientGUI.deploymentWhere", sel.name));
             } else {
-                statusBar.setText(msg("ASClientGUI.deploymentUnit", sel.name, hexName(sel.position),
-                      facingName(sel.facing)));
+                statusBar.setText(msg("ASClientGUI.deploymentUnit", sel.name, hexName(plannedDest),
+                      facingName(plannedFacing)));
             }
-            button(msg("ASClientGUI.button.turnLeft"), () -> placeAt(sel, sel.position, sel.facing - 1), canPlace(sel));
-            button(msg("ASClientGUI.button.turnRight"), () -> placeAt(sel, sel.position, sel.facing + 1),
-                  canPlace(sel));
-            button(msg("ASClientGUI.button.done"), () -> {
-                client.sendDone(true);
-                selectedUnit = -1;
-                refresh();
-            }, !done);
+            button(msg("ASClientGUI.button.nextUnit"), this::selectNext, mine);
+            airButtons(sel, mine && (sel != null));
+            button(msg("ASClientGUI.button.turnLeft"), () -> turn(-1), planned);
+            button(msg("ASClientGUI.button.turnRight"), () -> turn(1), planned);
+            button(msg("ASClientGUI.button.place"), this::sendPlacement, planned);
         } else if (phase.isReport() || phase.isVictory()) {
             Player me = client.getLocalPlayer();
             statusBar.setText(phase.isVictory() ? msg("ASClientGUI.gameOver")
@@ -783,7 +984,7 @@ public class ASClientGUI extends AbstractClientGUI {
         int best = -1;
         int[] preference = jumpMode ? new int[] { ASUnit.JUMP }
               : new int[] { ASUnit.STAND, ASUnit.GROUND, ASUnit.MINIMUM, ASUnit.SPRINT };
-        List<MoveOption> legal = engine().legalMoves(sel);
+        List<MoveOption> legal = plannedMoves(sel);
         for (int mode : preference) {
             boolean reachable = legal.stream().anyMatch(m -> (m.dest() == dest) && (m.mode() == mode));
             if ((best < 0) && reachable) {
@@ -808,12 +1009,88 @@ public class ASClientGUI extends AbstractClientGUI {
         refresh();
     }
 
+    /** The moves for the planned air choice: automatic = as the AI bots, else only those with that choice. */
+    private List<MoveOption> plannedMoves(ASUnit sel) {
+        int air = airChoice(sel);
+        if (air < 0) {
+            return engine().aiMoves(sel);
+        }
+        return engine().legalMoves(sel).stream().filter(m -> (m.air() == air) || (m.mode() == ASUnit.STAND)
+              || (m.mode() == ASUnit.IMMOBILE)).toList();
+    }
+
+    /** The air choice that applies to the selected unit (a QuadVee keeps its mode unless you switch it). */
+    private int airChoice(ASUnit sel) {
+        if ((plannedAir < 0) && (sel != null) && sel.isQuadVee()) {
+            return sel.vehicleMode ? 1 : 0;
+        }
+        return plannedAir;
+    }
+
+    /** True if the planned move makes an airborne WiGE land where it can't (a crash). */
+    private boolean willCrash(ASUnit sel) {
+        if ((sel == null) || (sel.motive != ASUnit.MOT_WIGE) || !sel.airborne || (plannedDest == null)) {
+            return false;
+        }
+        int dest = game().asBoard().index(plannedDest);
+        for (MoveOption m : plannedMoves(sel)) {
+            if ((m.dest() == dest) && (m.mode() == plannedMode)) {
+                return (m.air() == 0) && !game().asBoard().canLandWige(dest);
+            }
+        }
+        return false;
+    }
+
+    /** The height / air / mode buttons for VTOLs, WiGEs and QuadVees (movement and deployment). */
+    private void airButtons(ASUnit sel, boolean enabled) {
+        if (sel == null) {
+            return;
+        }
+        if (sel.motive == ASUnit.MOT_VTOL) {
+            MegaMekButton down = button(msg("ASClientGUI.button.heightDown"), () -> {
+                plannedAir = Math.max(-1, plannedAir - 1);
+                plannedDest = null;
+                refresh();
+            }, enabled && (plannedAir > -1));
+            down.setToolTipText(msg("ASClientGUI.heightTip"));
+            String label = (plannedAir < 0) ? msg("ASClientGUI.height.auto")
+                  : ((plannedAir == 0) ? msg("ASClientGUI.height.land") : msg("ASClientGUI.height.n", plannedAir));
+            MegaMekButton show = button(label, () -> { }, false);
+            show.setToolTipText(msg("ASClientGUI.heightTip"));
+            MegaMekButton up = button(msg("ASClientGUI.button.heightUp"), () -> {
+                plannedAir = Math.min(ASEngine.MAX_VTOL_HEIGHT, plannedAir + 1);
+                plannedDest = null;
+                refresh();
+            }, enabled && (plannedAir < ASEngine.MAX_VTOL_HEIGHT));
+            up.setToolTipText(msg("ASClientGUI.heightTip"));
+        } else if (sel.motive == ASUnit.MOT_WIGE) {
+            String label = (plannedAir < 0) ? msg("ASClientGUI.button.wigeAuto")
+                  : msg((plannedAir == 1) ? "ASClientGUI.button.wigeUp" : "ASClientGUI.button.wigeDown");
+            MegaMekButton b = button(label, () -> {
+                plannedAir = (plannedAir == -1) ? 1 : ((plannedAir == 1) ? 0 : -1);
+                plannedDest = null;
+                refresh();
+            }, enabled);
+            b.setToolTipText(msg("ASClientGUI.wigeTip"));
+        } else if (sel.isQuadVee()) {
+            boolean vehicle = airChoice(sel) == 1;
+            MegaMekButton b = button(msg(vehicle ? "ASClientGUI.button.qvVehicle" : "ASClientGUI.button.qvMek"), () -> {
+                plannedAir = (airChoice(sel) == 1) ? 0 : 1;
+                plannedDest = null;
+                jumpMode = false;
+                refresh();
+            }, enabled);
+            b.setToolTipText(msg("ASClientGUI.qvTip"));
+        }
+    }
+
     private void sendMove() {
         ASUnit sel = selected();
         if ((sel == null) || (plannedDest == null)) {
             return;
         }
-        client.moveUnit(sel.getId(), plannedDest.getX(), plannedDest.getY(), plannedMode, plannedFacing);
+        client.moveUnit(sel.getId(), plannedDest.getX(), plannedDest.getY(), plannedMode, plannedFacing,
+              (plannedAir < 0) ? -1 : plannedAir);
         selectedUnit = -1;
         resetPlan();
         refresh();
@@ -880,19 +1157,21 @@ public class ASClientGUI extends AbstractClientGUI {
         }
         ASUnit here = null;
         for (ASUnit u : game().getUnits()) {
-            if (u.alive() && c.equals(u.position)) {
+            if (u.alive() && !u.aboard() && c.equals(u.position)) {
                 here = u;
             }
         }
         GamePhase phase = game().getPhase();
         ASUnit sel = selected();
+        if (phase.isMovement() && isEligible(sel) && !sel.aboard() && (here != null) && (rideHere(sel, c) != null)) {
+            planMoveTo(c);                            // infantry clicked a transport it can get on
+            return;
+        }
         if (phase.isDeployment()) {
-            if ((here != null) && canPlace(here) && ((sel == null) || (here.getId() != sel.getId()))) {
-                selectedUnit = here.getId();
-                viewedUnit = -1;
-            } else if (canPlace(sel) && ((here == null) || (here.getId() == sel.getId()))
-                  && engine().canDeployAt(game().sideOf(sel), game().asBoard().index(c))) {
-                placeAt(sel, c, sel.facing);
+            int hex = game().asBoard().index(c);
+            if (isEligible(sel) && engine().canDeployAt(sel, hex)) {
+                plannedDest = c;                      // show it there; turn it, then Place
+                plannedFacing = engine().faceCenter(hex);
             } else if (here != null) {
                 viewedUnit = here.getId();
             }
@@ -921,6 +1200,19 @@ public class ASClientGUI extends AbstractClientGUI {
             noteWhyNot(sel, here);
             refresh();
         }
+    }
+
+    /** The transport in hex c that this infantry unit could get on now, or null. */
+    private ASUnit rideHere(ASUnit sel, Coords c) {
+        if ((sel == null) || !sel.isInfantry() || (c == null)) {
+            return null;
+        }
+        for (ASUnit t : game().getUnits()) {
+            if (t.alive() && !t.aboard() && c.equals(t.position) && (engine().carrierFit(t, sel) > 0)) {
+                return t;
+            }
+        }
+        return null;
     }
 
     /**
@@ -983,10 +1275,7 @@ public class ASClientGUI extends AbstractClientGUI {
         }
         GamePhase phase = game().getPhase();
         ASUnit sel = selected();
-        if (canPlace(u)) {
-            selectedUnit = unitId;
-            viewedUnit = -1;
-        } else if (isEligible(u)) {
+        if (isEligible(u)) {
             selectedUnit = unitId;
             viewedUnit = -1;
             resetPlan();

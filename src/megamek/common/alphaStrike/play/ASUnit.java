@@ -52,6 +52,8 @@ import megamek.common.units.Entity;
  */
 public class ASUnit implements InGameObject, Serializable {
 
+    private static final long serialVersionUID = 324451177510214109L;   // (as in 0.7.5, so its saves load)
+
     // movement modes (same order as the Python simulator)
     public static final int STAND = 0;
     public static final int GROUND = 1;
@@ -101,8 +103,30 @@ public class ASUnit implements InGameObject, Serializable {
         return (c3Type == C3_NONE) ? "" : ASMessages.getString("ASUnit.c3." + c3Type);
     }
 
-    // critical hit effects
-    public static final int C_AMMO = 1, C_ENGINE = 2, C_FC = 3, C_WEAPON = 4, C_MP = 5, C_DESTROYED = 6;
+    // critical hit effects (C_STUNNED.. are vehicle results, C_MOTIVE_.. the Motive Systems Damage Table [p. 50])
+    public static final int C_AMMO = 1, C_ENGINE = 2, C_FC = 3, C_WEAPON = 4, C_MP = 5, C_DESTROYED = 6,
+          C_STUNNED = 7, C_CREW_KILLED = 8, C_MOTIVE_2 = 9, C_MOTIVE_HALF = 10, C_MOTIVE_IMMOBILE = 11;
+
+    // movement types [p. 35]: the card's movement code
+    public static final int MOT_LEGS = 0, MOT_TRACKED = 1, MOT_WHEELED = 2, MOT_HOVER = 3, MOT_NAVAL = 4,
+          MOT_SUB = 5, MOT_VTOL = 6, MOT_WIGE = 7, MOT_RAIL = 8;
+    // what kind of unit: K_* bits
+    public static final int K_VEHICLE = 1,      // combat / support vehicle: vehicle crits, motive damage
+          K_AMP = 2,                            // amphibious: tracked / wheeled units can cross water [p. 76]
+          K_NO_ORO = 4,                         // wheeled support vehicle without off-road: +1" per inch [p. 36]
+          K_NO_HEAT = 8,                        // no heat scale (only 'Mechs have one): HT adds damage [p. 78]
+          K_QV_T = 16,                          // QuadVee with tracks in vehicle mode (card code qt) [p. 178]
+          K_QV_W = 32,                          // QuadVee with wheels (qw)
+          K_FC1 = 64,                           // +1 to-hit on weapon attacks: support vehicle with BFC, or an
+                                                // IndustrialMech without AFC [p. 44]
+          K_FC2 = 128,                          // +2: support vehicle with neither AFC nor BFC
+          K_INF = 256,                          // infantry (conventional or battle armor): no crits, no facing
+          K_BA = 512,                           // battle armor (also K_INF)
+          K_PROTO = 1024,                       // ProtoMech: 1 level tall, its own critical hit table
+          K_AM = 2048,                          // anti-'Mech (AM): infantry that can attack units next to it
+          K_MEC = 4096,                         // battle armor that can ride outside an Omni unit [p. 78]
+          K_XMEC = 8192,                        // battle armor that can ride outside any 'Mech or ground vehicle
+          K_OMNI = 16384;                       // Omni unit: carries one MEC battle armor outside [p. 78]
 
     private int id = Entity.NONE;
     private int ownerId = -1;
@@ -118,6 +142,10 @@ public class ASUnit implements InGameObject, Serializable {
     /** C3 system (C3_*) and whether it is a boosted one (only Angel ECM jams it). */
     public final int c3Type;
     public final boolean c3Boosted;
+    /** Movement type (MOT_*) and kind of unit (K_* bits). */
+    public final int motive, kind;
+    /** Infantry transport space (IT#, rounded down) and the space this infantry unit needs (CAR#) [pp. 38, 77]. */
+    public final int itCapacity, cargo;
     /**
      * C3 network set up in the lobby: the unit's master (-1 = none / top of the network) and network id (-1 = none).
      */
@@ -135,7 +163,27 @@ public class ASUnit implements InGameObject, Serializable {
     public int armor, structure, moveIn, jumpIn, tmm, heat;
     public boolean shutdown, armUsed, destroyed, doomed;
     public int engineHits, fcHits, mpHits, weaponHits;
+    /** Vehicles: turns the crew is still stunned (can't move or attack, counts as immobile) and motive hits. */
+    public int stunned, motiveHits;
+    /**
+     * Flying (VTOL, WiGE): in the air or landed, and the level the bottom of the unit is at while in the air (map
+     * levels, like hex elevations). QuadVees: in vehicle mode.
+     */
+    public boolean airborne, vehicleMode;
+    public int alt;
+    /** In the air: levels above the ground below it (for the map label). */
+    public int heightAbove;
+    /** Motive hits by kind, for the card: -2" results, halved results, immobilized. */
+    public int motive2Hits, motiveHalfHits;
+    public boolean motiveOut;
     public boolean moved, acted, fired;
+    /**
+     * Transport: the unit carrying this one, as its id + 1 (0 = not aboard; +1 so older saves read as "not aboard").
+     * An aboard unit is at its carrier's position but not on the map: it can't attack or be attacked [p. 38].
+     */
+    public int carrierRef;
+    /** Riding outside (mechanized battle armor, MEC / XMEC) rather than inside a transport bay (IT). */
+    public boolean external;
     public int mode = STAND;
     public int ovUsed, incomingHeat;
     public final List<Integer> pendingCrits = new ArrayList<>();
@@ -224,6 +272,35 @@ public class ASUnit implements InGameObject, Serializable {
             c3Type = C3_NONE;
         }
         c3Boosted = has(element, BattleForceSUA.C3BSM) || has(element, BattleForceSUA.C3BSS);
+        boolean infantry = element.isInfantry();
+        String moveCode = element.getPrimaryMovementMode();
+        // infantry with the s code (UMU) walk on land; they can't go into water yet
+        motive = (infantry && "s".equals(moveCode)) ? MOT_LEGS : motiveOf(moveCode);
+        boolean vehicle = element.isCombatVehicle() || (element.isSupportVehicle() && element.isGround());
+        int k = vehicle ? K_VEHICLE : 0;
+        k |= has(element, BattleForceSUA.AMP) ? K_AMP : 0;
+        k |= (element.isSupportVehicle() && (motive == MOT_WHEELED) && !has(element, BattleForceSUA.ORO)) ? K_NO_ORO
+              : 0;
+        k |= element.isMek() ? 0 : K_NO_HEAT;
+        String code = element.getPrimaryMovementMode();
+        k |= "qt".equals(code) ? K_QV_T : ("qw".equals(code) ? K_QV_W : 0);
+        boolean afc = has(element, BattleForceSUA.AFC);
+        if (element.isSupportVehicle() && !afc) {
+            k |= has(element, BattleForceSUA.BFC) ? K_FC1 : K_FC2;
+        } else if (element.isIndustrialMek() && !afc) {
+            k |= K_FC1;
+        }
+        k |= infantry ? K_INF : 0;
+        k |= element.isBattleArmor() ? K_BA : 0;
+        k |= element.isProtoMek() ? K_PROTO : 0;
+        k |= (infantry && has(element, BattleForceSUA.AM)) ? K_AM : 0;
+        k |= (element.isBattleArmor() && has(element, BattleForceSUA.MEC)) ? K_MEC : 0;
+        k |= (element.isBattleArmor() && has(element, BattleForceSUA.XMEC)) ? K_XMEC : 0;
+        k |= has(element, BattleForceSUA.OMNI) ? K_OMNI : 0;
+        kind = k;
+        airborne = motive == MOT_VTOL;            // VTOLs start in the air (their height is set when they're placed)
+        itCapacity = intSua(element, BattleForceSUA.IT);
+        cargo = infantry ? intSua(element, BattleForceSUA.CAR) : 0;
         jmps = intSua(element, BattleForceSUA.JMPS);
         jmpw = intSua(element, BattleForceSUA.JMPW);
         armor = fullArmor;
@@ -231,6 +308,100 @@ public class ASUnit implements InGameObject, Serializable {
         moveIn = baseMove;
         jumpIn = baseJump;
         tmm = baseTmm;
+    }
+
+    /** Movement type from the card's movement code [p. 35] ("" 'Mechs, t, w, h, n, s, v, g, r...). */
+    static int motiveOf(String code) {
+        if (code == null) {
+            return MOT_LEGS;
+        }
+        return switch (code) {
+            case "t" -> MOT_TRACKED;
+            case "w", "w(b)", "w(m)" -> MOT_WHEELED;
+            case "h" -> MOT_HOVER;
+            case "n" -> MOT_NAVAL;
+            case "s" -> MOT_SUB;
+            case "v" -> MOT_VTOL;
+            case "g" -> MOT_WIGE;
+            case "r" -> MOT_RAIL;
+            default -> MOT_LEGS;            // 'Mechs, QuadVees, ProtoMechs, infantry on foot / jump / motorized
+        };
+    }
+
+    /** True for a VTOL or WiGE. */
+    public boolean isFlyer() {
+        return (motive == MOT_VTOL) || (motive == MOT_WIGE);
+    }
+
+    /** True for a QuadVee. */
+    public boolean isQuadVee() {
+        return (kind & (K_QV_T | K_QV_W)) != 0;
+    }
+
+    /** The movement type it uses right now (a QuadVee in vehicle mode moves on tracks or wheels). */
+    public int motiveNow() {
+        if (vehicleMode && isQuadVee()) {
+            return ((kind & K_QV_T) != 0) ? MOT_TRACKED : MOT_WHEELED;
+        }
+        return motive;
+    }
+
+    /** Jump Move right now (none for a QuadVee in vehicle mode) [p. 178]. */
+    public int jumpNow() {
+        return (vehicleMode && isQuadVee()) ? 0 : jumpIn;
+    }
+
+    /** True for a combat or support vehicle. */
+    public boolean isVehicle() {
+        return (kind & K_VEHICLE) != 0;
+    }
+
+    /** True if the unit is riding in or on another unit. */
+    public boolean aboard() {
+        return carrierRef != 0;
+    }
+
+    /** The id of the unit carrying this one (only when aboard). */
+    public int carrierId() {
+        return carrierRef - 1;
+    }
+
+    /** True for conventional infantry and battle armor. */
+    public boolean isInfantry() {
+        return (kind & K_INF) != 0;
+    }
+
+    /** True for battle armor. */
+    public boolean isBattleArmor() {
+        return (kind & K_BA) != 0;
+    }
+
+    /** True for conventional infantry (not battle armor). */
+    public boolean isConventionalInfantry() {
+        return (kind & (K_INF | K_BA)) == K_INF;
+    }
+
+    /** True for a ProtoMech. */
+    public boolean isProtoMek() {
+        return (kind & K_PROTO) != 0;
+    }
+
+    /** True for infantry and ProtoMechs on foot: they move as small units (1 level tall, 1 level per hex). */
+    public boolean isSmall() {
+        return (kind & (K_INF | K_PROTO)) != 0;
+    }
+
+    /** True if the unit has a heat scale ('Mechs). */
+    public boolean usesHeat() {
+        return (kind & K_NO_HEAT) == 0;
+    }
+
+    /** How the unit stands for line of sight: ASBoard.STAND_MEK, STAND_VEHICLE or in the air (airStand). */
+    public int stand() {
+        if (airborne) {
+            return ASBoard.airStand(alt);
+        }
+        return ((motiveNow() == MOT_LEGS) && !isSmall()) ? ASBoard.STAND_MEK : ASBoard.STAND_VEHICLE;
     }
 
     private static void fill(int[] times2, ASDamageVector v) {
@@ -245,16 +416,31 @@ public class ASUnit implements InGameObject, Serializable {
         return reduced(rearTimes2[band] / 2.0);
     }
 
+    /**
+     * REAR damage on the card at band 0/1/2 (0.5 = "0*"), before weapon hits.
+     *
+     * @param band 0, 1 or 2 (S, M, L)
+     *
+     * @return the damage
+     */
+    public double baseRearDamage(int band) {
+        return rearTimes2[band] / 2.0;
+    }
+
+    /**
+     * TUR damage on the card at band 0/1/2 (0.5 = "0*"), before weapon hits.
+     *
+     * @param band 0, 1 or 2 (S, M, L)
+     *
+     * @return the damage
+     */
+    public double baseTurretDamage(int band) {
+        return turTimes2[band] / 2.0;
+    }
+
     /** TUR damage at band 0/1/2 (0.5 = "0*"). */
     public double turretDamageAt(int band) {
         return reduced(turTimes2[band] / 2.0);
-    }
-
-    private double reduced(double d) {
-        if (weaponHits != 0) {
-            return (d >= 1) ? Math.max(0, (int) d - weaponHits) : 0;
-        }
-        return d;
     }
 
     private static boolean has(AlphaStrikeElement e, BattleForceSUA sua) {
@@ -299,9 +485,9 @@ public class ASUnit implements InGameObject, Serializable {
         return Math.max(moveIn - loss, 0);
     }
 
-    /** True if the unit can't move at all (shut down, or no Move left). */
+    /** True if the unit can't move at all (shut down, crew stunned, or no Move left). */
     public boolean immobile() {
-        return shutdown || ((groundInches() <= 0) && (jumpIn <= 0));
+        return shutdown || (stunned > 0) || ((groundInches() <= 0) && (jumpIn <= 0));
     }
 
     /** Armor + structure left. */
@@ -316,7 +502,7 @@ public class ASUnit implements InGameObject, Serializable {
 
     /** Target movement modifier for a movement mode this turn [p. 42]. */
     public int tmmNow(int mode, ASRules r) {
-        if ((mode == IMMOBILE) || shutdown) {
+        if ((mode == IMMOBILE) || shutdown || (stunned > 0)) {
             return r.targetImmobile;
         }
         if ((mode == STAND) || (mode == MINIMUM)) {
@@ -324,9 +510,7 @@ public class ASUnit implements InGameObject, Serializable {
         }
         int t = tmm;
         if (mode == JUMP) {
-            if (baseJump != baseMove) {
-                t = ASRules.tmmForMove(jumpIn);
-            }
+            // the card's TMM +1 for jumping [p. 45]; a different jump distance is already in JMPS / JMPW [p. 78]
             t += r.targetJumpedExtra + jmps - jmpw;
         }
         if (heat >= 2) {
@@ -337,9 +521,16 @@ public class ASUnit implements InGameObject, Serializable {
 
     /** Damage at range band 0/1/2 after weapon hits; 0.5 = "0*". */
     public double damageAt(int band) {
-        double d = baseDamage(band);
+        return reduced(baseDamage(band));
+    }
+
+    /** Damage after weapon hits and a vehicle's engine hit (-50%, round down) [p. 50]. */
+    private double reduced(double d) {
         if (weaponHits != 0) {
-            return (d >= 1) ? Math.max(0, (int) d - weaponHits) : 0;
+            d = (d >= 1) ? Math.max(0, (int) d - weaponHits) : 0;
+        }
+        if (isVehicle() && (engineHits > 0)) {
+            d = (d >= 1) ? Math.floor(d / 2) : 0;
         }
         return d;
     }
@@ -351,7 +542,8 @@ public class ASUnit implements InGameObject, Serializable {
 
     /** Heat its HT special deals at range band 0/1/2 (after weapon hits). */
     public int heatAt(int band) {
-        return has(F_HT) ? Math.max(0, ht[band] - weaponHits) : 0;
+        int h = has(F_HT) ? Math.max(0, ht[band] - weaponHits) : 0;
+        return (isVehicle() && (engineHits > 0)) ? h / 2 : h;
     }
 
     /** How much it may overheat at range band 0/1/2 (Long only with OVL). */
