@@ -107,6 +107,12 @@ public class ASHostGameManager implements IGameManager {
         }
         asGame.setBoard(0, twGame.getBoard(0));
         int converted = 0;
+        // the battlefield conditions from AS Settings (Battlefield tab), random ones rolled now [pp. 61-64]
+        megamek.common.alphaStrike.play.ASEnvironment env = megamek.common.alphaStrike.play.ASEnvironment.fromSpec(
+              envSpec, megamek.common.compute.Compute::d6, notes);
+        asGame.getRules().env = env;
+        asGame.getRules().setOptions(options);
+        asGame.terrainChanged();                        // (the special terrain rule decides what the map is)
         for (Entity entity : twGame.getEntitiesVector()) {
             if (!ASConverter.canConvert(entity)) {
                 notes.add(ASMessages.getString("ASHostGameManager.noCard", entity.getShortName()));
@@ -116,7 +122,19 @@ public class ASHostGameManager implements IGameManager {
                 AlphaStrikeElement element = ASConverter.convert(entity);
                 element.setId(entity.getId());
                 element.setOwnerId(entity.getOwnerId());
-                asGame.addUnit(new ASUnit(element));
+                ASUnit unit = new ASUnit(element);
+                String cannot = env.cannotOperate(unit);
+                if (cannot != null) {
+                    notes.add(cannot);                // vacuum: it can't take part [p. 61]
+                    continue;
+                }
+                int move = env.adjustMove(unit, unit.moveIn);
+                int jump = env.adjustJump(unit.jumpIn);
+                unit.gravityBonus = Math.max(0, move - unit.moveIn);
+                unit.gravityJumpBonus = Math.max(0, jump - unit.jumpIn);
+                unit.moveIn = move;
+                unit.jumpIn = jump;
+                asGame.addUnit(unit);
                 converted++;
             } catch (Exception ex) {
                 LOGGER.error(ex, "Could not convert {}", entity.getShortName());
@@ -124,6 +142,11 @@ public class ASHostGameManager implements IGameManager {
             }
         }
         copyC3Networks(twGame, asGame);
+        if (options.contains(megamek.common.alphaStrike.play.ASRules.OPT_ALT_AMMO)) {
+            for (ASUnit u : asGame.getUnits()) {             // alternate munitions picked in the lobby [p. 143]
+                u.ammo = megamek.common.alphaStrike.play.ASAmmo.valid(u, ammo.getOrDefault(u.getId(), 0));
+            }
+        }
         for (Player player : asGame.getPlayersList()) {
             boolean ownsUnits = asGame.getUnits().stream().anyMatch(u -> u.getOwnerId() == player.getId());
             if (!ownsUnits) {
@@ -141,6 +164,9 @@ public class ASHostGameManager implements IGameManager {
         asGame.getRules().frontLoaded = frontLoaded;
         asGame.getRules().setOptions(options);
         asGame.setPhase(GamePhase.STARTING_SCENARIO);
+        for (String line : env.describe()) {
+            notes.add(ASMessages.getString("ASHostGameManager.condition", line));
+        }
         for (String note : notes) {
             lobby.sendServerChat(note);
         }
@@ -163,6 +189,31 @@ public class ASHostGameManager implements IGameManager {
     @Override
     public void setGame(IGame g) {
         current().setGame(g);
+        if ((battle == null) && (g instanceof Game twGame) && (twGame.getVictoryContext() != null)
+              && (twGame.getVictoryContext().get(ASLobbySupport.SAVE_KEY) instanceof String saved)) {
+            // a lobby save made in an Alpha Strike lobby: take its settings and ammo back
+            twGame.getVictoryContext().remove(ASLobbySupport.SAVE_KEY);
+            rounds = ASLobbySupport.parseRounds(saved, rounds);
+            frontLoaded = ASLobbySupport.parseFrontLoaded(saved);
+            options = java.util.Set.copyOf(ASLobbySupport.parseOptions(saved));
+            envSpec = ASLobbySupport.parseEnv(saved);
+            ammo.clear();
+            ammo.putAll(ASLobbySupport.parseAmmo(saved));
+            LOGGER.info("Alpha Strike lobby save loaded: {}", saved);
+        }
+    }
+
+    /**
+     * Before a save in the lobby: puts the Alpha Strike settings and ammo into the game (MegaMek saves the game's
+     * victory context with it), so loading the save brings back an Alpha Strike lobby.
+     */
+    private void stampLobbySave() {
+        Game twGame = lobby.getGame();
+        java.util.HashMap<String, Object> ctx = (twGame.getVictoryContext() != null) ? twGame.getVictoryContext()
+              : new java.util.HashMap<>();
+        ctx.put(ASLobbySupport.SAVE_KEY, ASLobbySupport.settingsLine(rounds, frontLoaded, options, envSpec) + "\n"
+              + ASLobbySupport.ammoLine(ammo));
+        twGame.setVictoryContext(ctx);
     }
 
     @Override
@@ -181,7 +232,8 @@ public class ASHostGameManager implements IGameManager {
         if (battle == null) {
             lobby.sendServerChat(connId, ASLobbySupport.LOBBY_TAG + " "
                   + ASMessages.getString("ASHostGameManager.lobbyNote"));
-            lobby.sendServerChat(connId, ASLobbySupport.settingsLine(rounds, frontLoaded, options));
+            lobby.sendServerChat(connId, ASLobbySupport.settingsLine(rounds, frontLoaded, options, envSpec));
+            lobby.sendServerChat(connId, ASLobbySupport.ammoLine(ammo));
         }
     }
 
@@ -197,11 +249,17 @@ public class ASHostGameManager implements IGameManager {
 
     @Override
     public void saveGame(String fileName, boolean sendChat) {
+        if (battle == null) {
+            stampLobbySave();
+        }
         current().saveGame(fileName, sendChat);
     }
 
     @Override
     public void sendSaveGame(int connId, String fileName, String localPath) {
+        if (battle == null) {
+            stampLobbySave();
+        }
         current().sendSaveGame(connId, fileName, localPath);
     }
 
@@ -229,13 +287,14 @@ public class ASHostGameManager implements IGameManager {
     public List<ServerCommand> getCommandList(Server server) {
         List<ServerCommand> commands = new ArrayList<>(lobby.getCommandList(server));
         commands.add(new ASSettingsCommand(server, this));
+        commands.add(new ASAmmoCommand(server, this));
         commands.addAll(ASGameCommand.commands(server, () -> battle));
         return commands;
     }
 
     private int rounds = new megamek.common.alphaStrike.play.ASRules().maxTurns;
     private boolean frontLoaded;
-    private java.util.Set<String> options = java.util.Set.of();
+    private java.util.Set<String> options = megamek.common.alphaStrike.play.ASRules.DEFAULT_OPTIONS;
 
     /** Game length chosen in the lobby (0 = until one side is destroyed). */
     int rounds() {
@@ -252,12 +311,38 @@ public class ASHostGameManager implements IGameManager {
         return options;
     }
 
+    /** Alternate munitions picked in the lobby: entity id -> loadout (ASAmmo) [p. 143]. */
+    private final java.util.Map<Integer, Integer> ammo = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** The lobby's alternate munitions (entity id -> loadout); changed by ASAmmoCommand. */
+    java.util.Map<Integer, Integer> ammo() {
+        return ammo;
+    }
+
+    /** The lobby's game (MegaMek's units, before the battle). */
+    Game lobbyGame() {
+        return lobby.getGame();
+    }
+
     /** New settings from the AS Settings dialog (via ASSettingsCommand). */
     void setSettings(int rounds, boolean frontLoaded, java.util.Set<String> options) {
+        setSettings(rounds, frontLoaded, options, envSpec);
+    }
+
+    /** New settings with the battlefield conditions (the Battlefield tab, ASEnvironment spec). */
+    void setSettings(int rounds, boolean frontLoaded, java.util.Set<String> options, String env) {
         this.rounds = rounds;
         this.frontLoaded = frontLoaded;
         this.options = java.util.Set.copyOf(options);
+        this.envSpec = env;
     }
+
+    /** The battlefield conditions chosen in the lobby (ASEnvironment spec; random ones are rolled at the start). */
+    String envSpec() {
+        return envSpec;
+    }
+
+    private String envSpec = megamek.common.alphaStrike.play.ASEnvironment.DEFAULT_SPEC;
 
     @Override
     public void addReport(ReportEntry r) {

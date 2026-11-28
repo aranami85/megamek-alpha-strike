@@ -33,7 +33,11 @@
  */
 package megamek.client.ui.dialogs.unitSelectorDialogs;
 
+import megamek.common.alphaStrike.ASMessages;
 import megamek.common.alphaStrike.play.ASLobbySupport;
+import megamek.common.alphaStrike.play.ASTournament;
+import megamek.common.eras.Era;
+import megamek.common.eras.Eras;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.GridBagConstraints;
@@ -60,12 +64,15 @@ import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.event.ListSelectionEvent;
 import javax.swing.event.ListSelectionListener;
+import javax.swing.event.RowSorterEvent;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.TableColumn;
 import javax.swing.table.TableRowSorter;
 
+import com.formdev.flatlaf.FlatClientProperties;
 import com.formdev.flatlaf.extras.components.FlatTriStateCheckBox;
+import jakarta.annotation.Nullable;
 import megamek.MegaMek;
 import megamek.client.ui.Messages;
 import megamek.client.ui.clientGUI.GUIPreferences;
@@ -75,8 +82,8 @@ import megamek.client.ui.dialogs.advancedsearch.AdvancedSearchDialog;
 import megamek.client.ui.dialogs.advancedsearch.MekSearchFilter;
 import megamek.client.ui.models.XTableColumnModel;
 import megamek.common.TechConstants;
-import megamek.common.annotations.Nullable;
 import megamek.common.battleValue.BVCalculator;
+import megamek.common.battlefieldSupport.BattlefieldSupportAsset;
 import megamek.common.internationalization.I18n;
 import megamek.common.loaders.EntityLoadingException;
 import megamek.common.loaders.MekFileParser;
@@ -118,19 +125,40 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
     private JButton buttonAdvancedSearch;
     private JButton buttonResetSearch;
     private final JToggleButton buttonPvToggle = new JToggleButton(Messages.getString("MekSelectorDialog.TogglePV"));
+    private final JToggleButton buttonAssetCostToggle =
+          new JToggleButton(Messages.getString("MekSelectorDialog.ToggleAssetCost"));
+    private final JComboBox<String> assetSkillChooser = new JComboBox<>(new String[] {
+          Messages.getString("MekSelectorDialog.AssetSkill.Regular"),
+          Messages.getString("MekSelectorDialog.AssetSkill.Veteran") });
+    private final JToggleButton buttonGPToggle = new JToggleButton(Messages.getString("MekSelectorDialog.ToggleGP"));
     protected JList<String> listTechLevel = new JList<>();
-    private JLabel lblCount;
+    private final JComponent gpLine = new JPanel();
+    private final JLabel lblCount = new JLabel();
     /**
      * We need to map the selected index of listTechLevel to the actual TL it belongs to
      */
     protected Map<Integer, Integer> techLevelListToIndex = new HashMap<>();
     protected JComboBox<String> comboUnitType = new JComboBox<>();
     protected JComboBox<String> comboWeight = new JComboBox<>();
+    /** (AS) Era and faction: only units the faction has in that era (RAT Generator availability). */
+    protected JComboBox<Object> comboEra = new JComboBox<>();
+    protected JComboBox<Object> comboFaction = new JComboBox<>();
+    private final JLabel labelFactionNote = new JLabel();
+    private volatile java.util.Set<String> factionUnits;
+    private boolean fillingFactions;
+
+    /** A faction in the faction list. */
+    private record FactionItem(String key, String label) {
+        @Override
+        public String toString() {
+            return label;
+        }
+    }
     protected JLabel labelImage = new JLabel(""); // inline to avoid potential null pointer issues
     protected JTable tableUnits;
     protected JTextField textFilter;
-    protected JTextField textGunnery;
-    protected JTextField textPilot;
+    protected JTextField textGunnery = new JTextField("4", 3);
+    protected JTextField textPilot = new JTextField("5", 3);
     private final FlatTriStateCheckBox checkboxCanonOnly = createSourceFilterCheckbox(
           Messages.getString("MekSelectorDialog.chkCanonOnly"));
     private final FlatTriStateCheckBox checkboxHasPublishedRecordSheet = createSourceFilterCheckbox(
@@ -148,13 +176,28 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
     protected static MekSummaryCache mscInstance = MekSummaryCache.getInstance();
     protected MekSummary[] meks;
 
+    /** Sentinel type-codes for the unit-type filter combo entries that are not real {@link UnitType} values. */
+    static final int UNIT_TYPE_ALL = -1;
+    static final int UNIT_TYPE_SUPPORT_VEE = -2;
+    /**
+     * Maps each unit-type filter combo index to its {@link UnitType} code (or a sentinel above). This decouples the
+     * filter from the combo's positional order, which is necessary because some unit types (AERO) are omitted from the
+     * combo, so {@code selectedIndex - 1} no longer equals the {@link UnitType} value.
+     */
+    private final List<Integer> unitTypeComboCodes = new ArrayList<>();
+
     private final MekTableModel unitModel = new MekTableModel();
     private final XTableColumnModel unitColumnModel = new XTableColumnModel();
     private Predicate<MekSummary> unitSelectionScopeFilter = Objects::nonNull;
     private TableColumn pvColumn;
     private TableColumn bvColumn;
+    private TableColumn assetBvColumn;
+    private TableColumn assetBspColumn;
     private TableColumn rulesLevelColumn;
     private TableColumn variableRulesLevelColumn;
+
+    /** When true, skill-input listeners skip refreshing the table so a batch of changes triggers a single refresh. */
+    private boolean suppressSkillRefresh;
     protected MekSearchFilter searchFilter;
 
     protected JFrame frame;
@@ -274,6 +317,16 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         tableUnits.getColumnModel().getColumn(MekTableModel.COL_LEVEL).setCellRenderer(centeredRenderer);
         tableUnits.getColumnModel().getColumn(MekTableModel.COL_VTL).setCellRenderer(centeredRenderer);
 
+        AssetCostRenderer assetCostRenderer = new AssetCostRenderer();
+        tableUnits.getColumnModel().getColumn(MekTableModel.COL_ASSET_BV).setCellRenderer(assetCostRenderer);
+        tableUnits.getColumnModel().getColumn(MekTableModel.COL_ASSET_BSP).setCellRenderer(assetCostRenderer);
+
+        // Battlefield Support Assets have no BV or PV of their own (their cost is the asset cost column),
+        // so those cells are left blank for asset rows.
+        BvPvRenderer bvPvRenderer = new BvPvRenderer();
+        tableUnits.getColumnModel().getColumn(MekTableModel.COL_BV).setCellRenderer(bvPvRenderer);
+        tableUnits.getColumnModel().getColumn(MekTableModel.COL_PV).setCellRenderer(bvPvRenderer);
+
         tableUnits.setSelectionMode(multiSelect ?
               ListSelectionModel.MULTIPLE_INTERVAL_SELECTION :
               ListSelectionModel.SINGLE_SELECTION);
@@ -295,9 +348,12 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         }
         bvColumn = tableUnits.getColumnModel().getColumn(MekTableModel.COL_BV);
         pvColumn = tableUnits.getColumnModel().getColumn(MekTableModel.COL_PV);
+        assetBvColumn = tableUnits.getColumnModel().getColumn(MekTableModel.COL_ASSET_BV);
+        assetBspColumn = tableUnits.getColumnModel().getColumn(MekTableModel.COL_ASSET_BSP);
         rulesLevelColumn = tableUnits.getColumnModel().getColumn(MekTableModel.COL_LEVEL);
         variableRulesLevelColumn = tableUnits.getColumnModel().getColumn(MekTableModel.COL_VTL);
         togglePV(false);
+        toggleAssetCost(false);
         toggleVtl(isVTL());
         JScrollPane scrollTableUnits = new JScrollPane(tableUnits);
         scrollTableUnits.setName("scrollTableUnits");
@@ -346,20 +402,59 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         panelFilterButtons.add(labelUnitType, gridBagConstraints);
 
         DefaultComboBoxModel<String> unitTypeModel = new DefaultComboBoxModel<>();
+        unitTypeComboCodes.clear();
         unitTypeModel.addElement(Messages.getString("MekSelectorDialog.All"));
+        unitTypeComboCodes.add(UNIT_TYPE_ALL);
         for (int i = 0; i < UnitType.SIZE; i++) {
             // the AERO type does not match any units and there are no preconstructed lifeboats or escape pods
             if (i != UnitType.AERO) {
                 unitTypeModel.addElement(UnitType.getTypeDisplayableName(i));
+                unitTypeComboCodes.add(i);
             }
         }
         unitTypeModel.addElement(Messages.getString("MekSelectorDialog.SupportVee"));
+        unitTypeComboCodes.add(UNIT_TYPE_SUPPORT_VEE);
         comboUnitType.setModel(unitTypeModel);
         comboUnitType.setName("comboUnitType");
         comboUnitType.addActionListener(this);
         gridBagConstraintsWest.gridx = 1;
         gridBagConstraintsWest.gridy = 0;
         panelFilterButtons.add(comboUnitType, gridBagConstraintsWest);
+
+        // (AS) era and faction, like the RAT Generator: only the units that faction has in that era
+        JPanel panelFaction = new JPanel(new GridBagLayout());
+        GridBagConstraints fc = new GridBagConstraints();
+        fc.anchor = GridBagConstraints.WEST;
+        fc.insets = new Insets(2, 0, 2, 6);
+        fc.gridx = 0;
+        fc.gridy = 0;
+        panelFaction.add(new JLabel(ASMessages.getString("ASFaction.era")), fc);
+        comboEra.addItem(ASMessages.getString("ASFaction.anyEra"));
+        for (Era era : Eras.getEras()) {
+            if (era.mulId() >= 0) {
+                comboEra.addItem(era);
+            }
+        }
+        comboEra.setName("comboEra");
+        comboEra.setRenderer(ASFactionFilter.eraRenderer());
+        comboEra.addActionListener(e -> {
+            fillFactions();
+            factionChanged();
+        });
+        fc.gridx = 1;
+        panelFaction.add(comboEra, fc);
+        fc.gridx = 2;
+        panelFaction.add(new JLabel(ASMessages.getString("ASFaction.faction")), fc);
+        comboFaction.setName("comboFaction");
+        comboFaction.setToolTipText(ASMessages.getString("ASFaction.tooltip"));
+        comboFaction.addActionListener(e -> factionChanged());
+        fc.gridx = 3;
+        panelFaction.add(comboFaction, fc);
+        fc.gridx = 0;
+        fc.gridy = 1;
+        fc.gridwidth = 4;
+        panelFaction.add(labelFactionNote, fc);
+        fillFactions();
 
         JPanel panelSourceFilters = new JPanel(new GridBagLayout());
         checkboxCanonOnly.setName("checkboxCanonOnly");
@@ -410,73 +505,32 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         panelFilterButtons.add(textFilter, gridBagConstraintsWest);
         gridBagConstraintsWest.fill = GridBagConstraints.NONE;
 
-        // Add the Gunnery and Piloting entry boxes and labels to the filter panel in the UI
+        // Gunnery and Piloting textfields and labels
         JLabel lblGun = new JLabel(Messages.getString("MekSelectorDialog.m_labelGunnery"));
         lblGun.setName("lblGun");
-        gridBagConstraintsWest.gridx = 0;
-        gridBagConstraintsWest.gridy = 5;
-        if (CLIENT_PREFERENCES.useGPinUnitSelection()) {
-            panelFilterButtons.add(lblGun, gridBagConstraintsWest);
-        }
-
-        textGunnery = new JTextField("4");
         textGunnery.setName("textGunnery");
-        if (CLIENT_PREFERENCES.useGPinUnitSelection()) {
-            textGunnery.getDocument().addDocumentListener(new DocumentListener() {
-                // Set the table to refresh when the gunnery is changed
-                @Override
-                public void changedUpdate(DocumentEvent e) {
-                    sorter.allRowsChanged();
-                }
-
-                @Override
-                public void insertUpdate(DocumentEvent e) {
-                    sorter.allRowsChanged();
-                }
-
-                @Override
-                public void removeUpdate(DocumentEvent e) {
-                    sorter.allRowsChanged();
-                }
-
-            });
-            gridBagConstraintsWest.gridx = 1;
-            gridBagConstraintsWest.gridy = 5;
-            panelFilterButtons.add(textGunnery, gridBagConstraintsWest);
-        }
+        textGunnery.getDocument().addDocumentListener(new GPDocumentListener());
 
         JLabel lblPilot = new JLabel(Messages.getString("MekSelectorDialog.m_labelPiloting"));
         lblGun.setName("lblPilot");
-        gridBagConstraintsWest.gridx = 0;
-        gridBagConstraintsWest.gridy = 6;
-        if (CLIENT_PREFERENCES.useGPinUnitSelection()) {
-            panelFilterButtons.add(lblPilot, gridBagConstraintsWest);
-        }
-
-        textPilot = new JTextField("5");
         textPilot.setName("textPilot");
-        if (CLIENT_PREFERENCES.useGPinUnitSelection()) {
-            textPilot.getDocument().addDocumentListener(new DocumentListener() {
-                // Set the table to refresh when the piloting is changed
-                @Override
-                public void changedUpdate(DocumentEvent e) {
-                    sorter.allRowsChanged();
-                }
+        textPilot.getDocument().addDocumentListener(new GPDocumentListener());
 
-                @Override
-                public void insertUpdate(DocumentEvent e) {
-                    sorter.allRowsChanged();
-                }
-
-                @Override
-                public void removeUpdate(DocumentEvent e) {
-                    sorter.allRowsChanged();
-                }
-            });
-            gridBagConstraintsWest.gridx = 1;
-            gridBagConstraintsWest.gridy = 6;
-            panelFilterButtons.add(textPilot, gridBagConstraintsWest);
-        }
+        gpLine.add(lblGun);
+        gpLine.add(textGunnery);
+        gpLine.add(Box.createHorizontalStrut(10));
+        gpLine.add(lblPilot);
+        gpLine.add(textPilot);
+        gpLine.add(Box.createHorizontalStrut(10));
+        JLabel lblAssetSkill = new JLabel(Messages.getString("MekSelectorDialog.m_labelAssetSkill"));
+        lblAssetSkill.setName("lblAssetSkill");
+        gpLine.add(lblAssetSkill);
+        assetSkillChooser.setName("assetSkillChooser");
+        assetSkillChooser.setToolTipText(Messages.getString("MekSelectorDialog.AssetSkill.ToolTip"));
+        // Recompute the asset cost column when the Regular/Veteran selection changes.
+        assetSkillChooser.addActionListener(e -> refreshSkillAdjustedColumns());
+        gpLine.add(assetSkillChooser);
+        gpLine.setVisible(CLIENT_PREFERENCES.useGPinUnitSelection());
 
         labelImage.setHorizontalAlignment(SwingConstants.CENTER);
         labelImage.setName("labelImage");
@@ -490,6 +544,7 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         panelFilterButtons.add(labelImage, gridBagConstraints);
 
         JPanel panelSearchButtons = new JPanel(new GridBagLayout());
+        gridBagConstraintsWest.insets = new Insets(0, 7, 0, 0);
 
         buttonAdvancedSearch = new JButton(Messages.getString("MekSelectorDialog.AdvSearch"));
         buttonAdvancedSearch.setName("buttonAdvancedSearch");
@@ -512,9 +567,18 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         gridBagConstraintsWest.gridy = 0;
         panelSearchButtons.add(buttonPvToggle, gridBagConstraintsWest);
 
-        lblCount = new JLabel("");
-        gridBagConstraintsWest.gridx = 3;
-        gridBagConstraintsWest.gridy = 0;
+        buttonAssetCostToggle.setName("buttonToggleAssetCost");
+        buttonAssetCostToggle.setToolTipText(Messages.getString("MekSelectorDialog.ToggleAssetCost.ToolTip"));
+        buttonAssetCostToggle.addActionListener(e -> toggleAssetCost(buttonAssetCostToggle.isSelected()));
+        gridBagConstraintsWest.gridx++;
+        panelSearchButtons.add(buttonAssetCostToggle, gridBagConstraintsWest);
+
+        buttonGPToggle.setSelected(CLIENT_PREFERENCES.useGPinUnitSelection());
+        buttonGPToggle.addActionListener(e -> toggleGP());
+        gridBagConstraintsWest.gridx++;
+        panelSearchButtons.add(buttonGPToggle, gridBagConstraintsWest);
+
+        gridBagConstraintsWest.gridx++;
         panelSearchButtons.add(lblCount, gridBagConstraintsWest);
 
         gridBagConstraints = new GridBagConstraints();
@@ -524,10 +588,15 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         gridBagConstraints.insets = new Insets(10, 10, 5, 0);
         selectionPanel.add(panelFilterButtons, gridBagConstraints);
 
-        gridBagConstraints.insets = new Insets(10, 10, 10, 0);
-        selectionPanel.add(panelSearchButtons, gridBagConstraints);
+        gridBagConstraints.insets = new Insets(0, 10, 0, 0);
+        selectionPanel.add(panelFaction, gridBagConstraints);
 
-        gridBagConstraints.insets = new Insets(5, 0, 0, 0);
+        gridBagConstraints.insets = new Insets(10, 10, 0, 0);
+        selectionPanel.add(panelSearchButtons, gridBagConstraints);
+        gridBagConstraints.insets = new Insets(0, 10, 0, 0);
+        selectionPanel.add(gpLine, gridBagConstraints);
+
+        gridBagConstraints.insets = new Insets(10, 0, 0, 0);
         gridBagConstraints.fill = GridBagConstraints.BOTH;
         gridBagConstraints.weightx = 1;
         gridBagConstraints.weighty = 1;
@@ -583,10 +652,16 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         rootPane.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(enter, SELECT_ACTION);
         rootPane.getInputMap(JComponent.WHEN_FOCUSED).put(enter, SELECT_ACTION);
         rootPane.getActionMap().put(SELECT_ACTION, selectAction);
+
+        sorter.addRowSorterListener(event -> {
+            if (event.getType() == RowSorterEvent.Type.SORTED) {
+                updateUnitCount();
+            }
+        });
     }
 
     private boolean isVTL() {
-        return gameOptions != null && gameOptions.booleanOption(OptionsConstants.ALLOWED_ERA_BASED);
+        return (gameOptions != null) && gameOptions.booleanOption(OptionsConstants.ALLOWED_ERA_BASED);
     }
 
     private void updateTypeCombo() {
@@ -647,6 +722,27 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         listTechLevel.addListSelectionListener(this);
     }
 
+    private void toggleGP() {
+        CLIENT_PREFERENCES.setUseGpInUnitSelection(buttonGPToggle.isSelected());
+        gpLine.setVisible(CLIENT_PREFERENCES.useGPinUnitSelection());
+        // Reset the values when hidden so there isn't an invisible BV/cost modifier. Each reset would normally
+        // trigger a full table re-sort via its listener; suppress those and do a single refresh at the end, and only
+        // when a value actually changed (so closing an unedited Skills row does no work).
+        if (!CLIENT_PREFERENCES.useGPinUnitSelection()) {
+            boolean changed = !textGunnery.getText().equals("4")
+                  || !textPilot.getText().equals("5")
+                  || (assetSkillChooser.getSelectedIndex() != 0);
+            suppressSkillRefresh = true;
+            textGunnery.setText("4");
+            textPilot.setText("5");
+            assetSkillChooser.setSelectedIndex(0);
+            suppressSkillRefresh = false;
+            if (changed) {
+                sorter.allRowsChanged();
+            }
+        }
+    }
+
     /**
      * This is used to create the bottom row of buttons for the interface
      *
@@ -677,9 +773,16 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         techLevels.toArray(nTypes);
 
         final int nClass = comboWeight.getSelectedIndex();
-        final int nUnit = comboUnitType.getSelectedIndex() - 1;
-        final boolean checkSupportVee = Messages.getString("MekSelectorDialog.SupportVee")
-              .equals(comboUnitType.getSelectedItem());
+        // (AS) Alpha Strike has no Total Warfare rules levels: every level is allowed (Era / Faction narrow the list),
+        // and Battlefield Support Assets aren't units on the map (they come with battlefield support, step 10)
+        final boolean alphaStrike = ASLobbySupport.isActive();
+        listTechLevel.setEnabled(!alphaStrike);
+        listTechLevel.setToolTipText(alphaStrike ? ASMessages.getString("ASFaction.allTechLevels")
+              : Messages.getString("MekSelectorDialog.m_labelType.ToolTip"));
+        final Era era = selectedEra();
+        final int eraEnd = ((era == null) || (era.end().getYear() > 100000)) ? Integer.MAX_VALUE
+              : era.end().getYear();
+        final int selectedTypeCode = unitTypeCodeForComboIndex(comboUnitType.getSelectedIndex());
         // If current expression doesn't parse, don't update.
         try {
             unitTypeFilter = new RowFilter<>() {
@@ -706,16 +809,23 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
                                 && (allowInvalid || !mek.getLevel().equals("F"))
                                 /* Weight */
                                 && ((nClass == EntityWeightClass.SIZE) || (nClass == mek.getWeightClass()))
-                                /* Technology Level */
-                                && (techLevelMatch)
-                                /* Support Vehicles */
-                                && ((nUnit == -1) || (checkSupportVee && mek.isSupport())
-                                || (!checkSupportVee && mek.getUnitType().equals(UnitType.getTypeName(nUnit))))
+                                /* Technology Level ((AS) all levels) */
+                                && (techLevelMatch || alphaStrike)
+                                && !(alphaStrike && mek.isBattlefieldSupportAsset())
+                                /* Unit Type (incl. Support Vehicles and Battlefield Support Assets) */
+                                && matchesUnitTypeSelection(mek, selectedTypeCode)
                                 /* Additional caller-specific restrictions */
                                 && unitSelectionScopeFilter.test(mek)
+                                /* (AS) Faction and era: built by the end of the era, and the faction has it */
+                                && ((eraEnd == Integer.MAX_VALUE) || (mek.getYear() <= eraEnd))
+                                && ((factionUnits == null)
+                                || factionUnits.contains(ASFactionFilter.modelKey(mek)))
                                 /* Advanced Search */
                                 && ((searchFilter == null) || MekSearchFilter.isMatch(mek, searchFilter))
-                                && advancedSearchDialog.getASAdvancedSearch().matches(mek)) {
+                                && advancedSearchDialog.getASAdvancedSearch().matches(mek)
+                                /* Asset Advanced Search: tested against the row's asset form (the row
+                                 * itself for a standalone asset, or the linked asset for a base unit) */
+                                && advancedSearchDialog.getBFSAdvancedSearch().matches(assetSummaryFor(mek))) {
                         return matchesTextFilter(mek);
                     }
                     return false;
@@ -725,8 +835,141 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
             return;
         }
         sorter.setRowFilter(unitTypeFilter);
-        String msgUnitCount = Messages.getString("MekSelectorDialog.UnitCount");
-        lblCount.setText(String.format(" %s %d", msgUnitCount, sorter.getViewRowCount()));
+    }
+
+    /**
+     * Resolves a unit-type filter combo index to its {@link UnitType} code (or a sentinel: {@link #UNIT_TYPE_ALL},
+     * {@link #UNIT_TYPE_SUPPORT_VEE}). Robust to the AERO gap in the combo.
+     *
+     * @param comboIndex the selected combo index
+     *
+     * @return the type code, or {@link #UNIT_TYPE_ALL} if the index is out of range
+     */
+    protected int unitTypeCodeForComboIndex(int comboIndex) {
+        if ((comboIndex < 0) || (comboIndex >= unitTypeComboCodes.size())) {
+            return UNIT_TYPE_ALL;
+        }
+        return unitTypeComboCodes.get(comboIndex);
+    }
+
+    /**
+     * @param mek      the unit summary to test
+     * @param typeCode the selected unit-type code (see {@link #unitTypeCodeForComboIndex(int)})
+     *
+     * @return whether the unit matches the selected unit-type filter. The Battlefield Support Asset filter matches an
+     *       asset OR a base unit that has a linked asset, so a linked base/asset pair (shown as the base unit's row)
+     *       appears under both its own type filter and the Asset filter.
+     */
+    protected boolean matchesUnitTypeSelection(MekSummary mek, int typeCode) {
+        boolean hasLinkedAsset = !mek.isBattlefieldSupportAsset() && (mscInstance.getLinkedAsset(mek) != null);
+        return matchesUnitTypeSelection(typeCode, mek.getUnitType(), mek.isBattlefieldSupportAsset(),
+              mek.isSupport(), hasLinkedAsset);
+    }
+
+    /**
+     * Pure decision function for the unit-type filter (extracted for testability).
+     *
+     * @param typeCode       the selected unit-type code
+     * @param unitTypeName   the unit's {@link UnitType} name
+     * @param isAsset        whether the unit is a Battlefield Support Asset
+     * @param isSupport      whether the unit is a Support Vehicle
+     * @param hasLinkedAsset whether the unit is a base unit with a linked asset
+     *
+     * @return whether the unit matches the selected filter
+     */
+    static boolean matchesUnitTypeSelection(int typeCode, String unitTypeName, boolean isAsset, boolean isSupport,
+          boolean hasLinkedAsset) {
+        if (typeCode == UNIT_TYPE_ALL) {
+            return true;
+        }
+        if (typeCode == UNIT_TYPE_SUPPORT_VEE) {
+            return isSupport;
+        }
+        if (typeCode == UnitType.BATTLEFIELD_SUPPORT_ASSET) {
+            return isAsset || hasLinkedAsset;
+        }
+        return unitTypeName.equals(UnitType.getTypeName(typeCode));
+    }
+
+    protected void updateUnitCount() {
+        lblCount.setText(Messages.getString("MekSelectorDialog.UnitCount", sorter.getViewRowCount()));
+    }
+
+    /** (AS) The selected era, or null for any. */
+    private Era selectedEra() {
+        return (comboEra.getSelectedItem() instanceof Era era) ? era : null;
+    }
+
+    /** (AS) Fills the faction list with the factions of the selected era, keeping the choice if it is there. */
+    private void fillFactions() {
+        Object was = comboFaction.getSelectedItem();
+        fillingFactions = true;
+        try {
+            comboFaction.removeAllItems();
+            comboFaction.addItem(ASMessages.getString("ASFaction.anyFaction"));
+            if (!ASFactionFilter.ready()) {
+                comboFaction.setEnabled(false);
+                labelFactionNote.setText(ASMessages.getString("ASFaction.loading"));
+                return;
+            }
+            comboFaction.setEnabled(true);
+            labelFactionNote.setText("");
+            Era era = selectedEra();
+            for (var f : ASFactionFilter.factions(era)) {
+                FactionItem item = new FactionItem(f.getKey(), ASFactionFilter.name(f, era) + " (" + f.getKey()
+                      + ")");
+                comboFaction.addItem(item);
+                if ((was instanceof FactionItem old) && old.key().equals(f.getKey())) {
+                    comboFaction.setSelectedItem(item);
+                }
+            }
+        } finally {
+            fillingFactions = false;
+        }
+    }
+
+    /** (AS) A faction or era was chosen: work out the faction's units (in the background), then filter. */
+    private void factionChanged() {
+        if (fillingFactions) {
+            return;
+        }
+        if (!(comboFaction.getSelectedItem() instanceof FactionItem item)) {
+            factionUnits = null;
+            labelFactionNote.setText("");
+            filterUnits();
+            return;
+        }
+        Era era = selectedEra();
+        labelFactionNote.setText(ASMessages.getString("ASFaction.working"));
+        MekSummary[] all = mscInstance.getAllMeks();
+        new SwingWorker<java.util.Set<String>, Void>() {
+            @Override
+            protected java.util.Set<String> doInBackground() {
+                return ASFactionFilter.available(item.key(), era, all);
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    if (comboFaction.getSelectedItem() == item) {
+                        factionUnits = get();
+                        labelFactionNote.setText(ASMessages.getString("ASFaction.count", factionUnits.size()));
+                        filterUnits();
+                    }
+                } catch (Exception ex) {
+                    logger.error("Faction availability", ex);
+                    labelFactionNote.setText("");
+                }
+            }
+        }.execute();
+    }
+
+    /** (AS) A tournament packet with an era: use that era here (if none is chosen yet). */
+    private void usePacketEra() {
+        ASTournament t = ASTournament.current();
+        if ((t != null) && (t.era != null) && !t.era.equals(selectedEra())) {
+            comboEra.setSelectedItem(t.era);
+        }
     }
 
     private boolean matchesCanonFilter(MekSummary mek) {
@@ -753,7 +996,8 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         if (!textFilter.getText().isBlank()) {
             String text = I18n.normalizeTextToASCII(textFilter.getText(), false).toLowerCase();
             String[] tokens = text.split(" ");
-            String searchText = I18n.normalizeTextToASCII(unit.getName() + "###" + unit.getModel(), true).toLowerCase();
+            String searchText = I18n.normalizeTextToASCII(unit.getName() + "###" + unit.getModel()
+                  + assetNameSearchSuffix(unit), true).toLowerCase();
             for (String token : tokens) {
                 if (!searchText.contains(token)) {
                     return false;
@@ -761,6 +1005,25 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
             }
         }
         return true;
+    }
+
+    /**
+     * Returns extra searchable text for the basic name filter so that a Battlefield Support Asset can be found by its
+     * card title/subtitle. For a standalone asset row this is the asset's own card title/subtitle; for a base unit row
+     * with a linked asset it is the linked asset's; otherwise it is empty.
+     *
+     * @param unit the unit summary shown in the row
+     *
+     * @return the extra text (prefixed with a separator), or an empty string when the row has no asset form
+     */
+    private String assetNameSearchSuffix(MekSummary unit) {
+        MekSummary asset = assetSummaryFor(unit);
+        if (asset == null) {
+            return "";
+        }
+        String title = (asset.getBfsCardTitle() != null) ? asset.getBfsCardTitle() : "";
+        String subtitle = (asset.getBfsCardSubtitle() != null) ? asset.getBfsCardSubtitle() : "";
+        return "###" + title + "###" + subtitle;
     }
 
     /**
@@ -781,27 +1044,66 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
     protected void configureUnitSelectionScope() {}
 
     /**
+     * Gets the price the unit table shows for a unit. MegaMek shows the construction cost; a host application that
+     * prices units differently (such as MekHQ with its unit price multipliers or Battle Value-based pricing) overrides
+     * this so the table shows what the unit will actually cost. Called for every visible row and on every sort, so
+     * overrides must price from the summary alone rather than loading the unit.
+     *
+     * @param summary the unit to price
+     *
+     * @return the price to display, in C-bills
+     *
+     * @author Illiani
+     * @since 0.51.01
+     */
+    protected long getDisplayedPrice(MekSummary summary) {
+        return summary.getCost();
+    }
+
+    /**
      * @return the selected entity (required for MekHQ/MegaMek overrides)
      */
     protected Entity refreshUnitView() {
-        Entity selectedEntity = getSelectedEntity();
-        panePreview.updateDisplayedEntity(selectedEntity, getSelectedMekSummary());
-        // Empty the unit preview icon if there's no entity selected
-        if (selectedEntity == null) {
+        MekSummary selectedSummary = getSelectedMekSummary();
+        // A row that is itself an asset uses the asset Entity for its Summary and TRO as well as its BFS Card.
+        boolean standaloneAsset = (selectedSummary != null) && selectedSummary.isBattlefieldSupportAsset();
+
+        Entity baseEntity = standaloneAsset ? null : getSelectedEntity();
+
+        MekSummary assetSummary = getSelectedAssetSummary();
+        Entity loadedAsset = (assetSummary != null) ? loadEntity(assetSummary) : null;
+        BattlefieldSupportAsset assetEntity =
+              (loadedAsset instanceof BattlefieldSupportAsset asset) ? asset : null;
+
+        Entity textualEntity = standaloneAsset ? assetEntity : baseEntity;
+        panePreview.updateDisplayedEntity(textualEntity, standaloneAsset ? null : selectedSummary, assetEntity);
+
+        Entity previewEntity = (textualEntity != null) ? textualEntity : assetEntity;
+        // Empty the unit preview icon if there's nothing selected
+        if (previewEntity == null) {
             labelImage.setIcon(null);
         }
-        return selectedEntity;
+        return previewEntity;
     }
 
     /**
      * @return the selected entity
      */
     public @Nullable Entity getSelectedEntity() {
-        MekSummary ms = getSelectedMekSummary();
+        return loadEntity(getSelectedMekSummary());
+    }
+
+    /**
+     * Loads the {@link Entity} for the given unit summary.
+     *
+     * @param ms the unit summary to load, or {@code null}
+     *
+     * @return the loaded entity, or {@code null} if the summary is {@code null} or cannot be loaded
+     */
+    protected @Nullable Entity loadEntity(@Nullable MekSummary ms) {
         if (ms == null) {
             return null;
         }
-
         try {
             // For some unknown reason the base path gets screwed up after you
             // print so this sets the source file to the full path.
@@ -825,6 +1127,55 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         ).filter(Objects::nonNull).collect(Collectors.toCollection(ArrayList::new));
     }
 
+    /**
+     * Returns the Battlefield Support Asset form of every selected row that has one. For a standalone asset row this is
+     * the asset itself; for a base unit row with a linked asset this is the linked asset; rows with no asset form are
+     * skipped. Callers that offer a "Select as Asset" action use this to obtain the asset entities for the selection.
+     *
+     * @return the asset entities for the selection (may be empty)
+     */
+    public ArrayList<Entity> getSelectedAssetEntities() {
+        return getSelectedMekSummaries().stream()
+              .map(this::assetSummaryFor)
+              .filter(Objects::nonNull)
+              .map(this::loadEntity)
+              .filter(Objects::nonNull)
+              .collect(Collectors.toCollection(ArrayList::new));
+    }
+
+    /** @return true when at least one row is selected for the standard selection actions. */
+    public boolean hasSelectedRows() {
+        return canSelectSelection(getSelectedMekSummaries().size());
+    }
+
+    /** Pure decision for standard selection actions, which accept every selectable entity form. */
+    static boolean canSelectSelection(int selectedCount) {
+        return selectedCount > 0;
+    }
+
+    /**
+     * @return true if the current selection is non-empty and every selected row has a Battlefield Support Asset form
+     *       (either it is an asset itself or has a linked asset). Callers use this to enable a "Select as Asset" action.
+     */
+    public boolean selectionCanSelectAsAsset() {
+        List<MekSummary> summaries = getSelectedMekSummaries();
+        long withoutAssetForm = summaries.stream().filter(ms -> assetSummaryFor(ms) == null).count();
+        return canSelectSelectionAsAsset(summaries.size(), (int) withoutAssetForm);
+    }
+
+    /**
+     * Pure decision: a selection may be added as Battlefield Support Assets when it is non-empty and every row has an
+     * asset form.
+     *
+     * @param selectedCount        number of selected rows
+     * @param withoutAssetFormCount number of selected rows that have no asset form
+     *
+     * @return true if the selection can be added as assets
+     */
+    static boolean canSelectSelectionAsAsset(int selectedCount, int withoutAssetFormCount) {
+        return (selectedCount > 0) && (withoutAssetFormCount == 0);
+    }
+
     /** @return The MekSummary for the selected unit. */
     public @Nullable MekSummary getSelectedMekSummary() {
         var summaries = getSelectedMekSummaries();
@@ -832,6 +1183,87 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
             return null;
         }
         return summaries.getFirst();
+    }
+
+    /**
+     * Returns the Battlefield Support Asset form of the selected row, if any. For a standalone asset row this is the
+     * row itself; for a base unit row that has a linked asset this is the linked asset; otherwise {@code null}. Callers
+     * that offer a "Select as Asset" action use this to obtain the asset summary.
+     *
+     * @return the selected asset summary, or {@code null} if the selection has no asset form
+     */
+    public @Nullable MekSummary getSelectedAssetSummary() {
+        return assetSummaryFor(getSelectedMekSummary());
+    }
+
+    /**
+     * Returns the Battlefield Support Asset form of the given unit summary, if any. For an asset summary this is the
+     * summary itself; for a base unit that has a linked asset this is the linked asset; otherwise {@code null}.
+     *
+     * @param ms a unit summary, or {@code null}
+     *
+     * @return the asset form of the given summary, or {@code null} if it has none
+     */
+    protected @Nullable MekSummary assetSummaryFor(@Nullable MekSummary ms) {
+        if (ms == null) {
+            return null;
+        }
+        return ms.isBattlefieldSupportAsset() ? ms : mscInstance.getLinkedAsset(ms);
+    }
+
+    /**
+     * Returns the cost, in Battle Value, to display for the given asset summary, honoring the selected Regular/Veteran
+     * asset skill. When Veteran is selected and the asset has a Veteran variant, its Veteran cost is returned;
+     * otherwise the Regular cost is returned (for a Veteran selection on an asset with no Veteran variant, the Regular
+     * cost is shown with an asterisk by the renderer).
+     *
+     * @param asset an asset summary, or {@code null}
+     *
+     * @return the asset cost in Battle Value, or 0 if {@code asset} is {@code null}
+     */
+    protected int assetCostBv(@Nullable MekSummary asset) {
+        if (asset == null) {
+            return 0;
+        }
+        if (showVeteranAssetCost() && (asset.getBfsVeteranBv() > 0)) {
+            return asset.getBfsVeteranBv();
+        }
+        return asset.getBV();
+    }
+
+    /** @return true if the asset skill selector is set to Veteran (so Veteran asset costs are shown). */
+    protected boolean showVeteranAssetCost() {
+        return assetSkillChooser.getSelectedIndex() == 1;
+    }
+
+    /** @return the Gunnery skill currently entered in the Skills controls (default 4). */
+    public int getSelectedGunnery() {
+        return parseSkillValue(textGunnery, 4);
+    }
+
+    /** @return the Piloting skill currently entered in the Skills controls (default 5). */
+    public int getSelectedPiloting() {
+        return parseSkillValue(textPilot, 5);
+    }
+
+    /** @return true if the asset skill selector is set to Veteran (rather than Regular). */
+    public boolean isVeteranAssetSkillSelected() {
+        return showVeteranAssetCost();
+    }
+
+    /**
+     * @param asset an asset summary, or {@code null}
+     *
+     * @return true if the asset cost shown for this row is a Regular cost standing in for a missing Veteran cost (i.e.
+     *       Veteran is selected but the asset has no Veteran variant) and should therefore be marked with an asterisk
+     */
+    protected boolean isAssetCostVeteranFallback(@Nullable MekSummary asset) {
+        return showVeteranAssetCost() && (asset != null) && (asset.getBfsVeteranBv() == 0);
+    }
+
+    /** @return true if the current selection has a Battlefield Support Asset form (see {@link #getSelectedAssetSummary()}). */
+    public boolean selectionHasAssetForm() {
+        return getSelectedAssetSummary() != null;
     }
 
     public List<MekSummary> getSelectedMekSummaries() {
@@ -844,7 +1276,7 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         // Loading meks can take a while, so it will have its own thread for MegaMek
         // This prevents the UI from freezing, and allows the
         // "Please wait..." dialog to behave properly on various Java VMs.
-        meks = mscInstance.getAllMeks();
+        meks = condenseLinkedAssets(mscInstance.getAllMeks());
         unitLoadingDialog.setVisible(false);
 
         // break out if there are no units to filter
@@ -853,6 +1285,24 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         } else {
             SwingUtilities.invokeLater(() -> unitModel.setData(meks));
         }
+    }
+
+    /**
+     * Removes Battlefield Support Asset summaries that have a linked base unit, so that a linked base/asset pair is
+     * shown as a single row (the base unit's). Standalone assets (no base unit) and all non-asset units are kept.
+     * When there are no assets this returns the input unchanged.
+     *
+     * @param allMeks the full set of unit summaries
+     *
+     * @return the condensed set, or {@code null} if the input was {@code null}
+     */
+    protected MekSummary[] condenseLinkedAssets(MekSummary[] allMeks) {
+        if (allMeks == null) {
+            return null;
+        }
+        return Arrays.stream(allMeks)
+              .filter(ms -> !(ms.isBattlefieldSupportAsset() && (mscInstance.getLinkedBaseUnit(ms) != null)))
+              .toArray(MekSummary[]::new);
     }
 
     /**
@@ -868,6 +1318,10 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
                 buttonPvToggle.setSelected(true);
                 togglePV(true);
             }
+            if (!comboFaction.isEnabled()) {
+                fillFactions();                 // (the RAT Generator data may have finished loading)
+            }
+            usePacketEra();
         }
         searchFilter = null;
         buttonResetSearch.setEnabled(false);
@@ -979,6 +1433,7 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
             advancedSearchDialog.setVisible(true);
             searchFilter = advancedSearchDialog.getTWAdvancedSearch().getMekSearchFilter();
             setResetSearchEnabledStatus();
+            usePacketEra();
             filterUnits();
         } else if (ev.getSource().equals(buttonResetSearch)) {
             advancedSearchDialog.clearSearches();
@@ -990,7 +1445,8 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
 
     private void setResetSearchEnabledStatus() {
         buttonResetSearch.setEnabled(((searchFilter != null) && !searchFilter.isDisabled)
-              || advancedSearchDialog.getASAdvancedSearch().isActive());
+              || advancedSearchDialog.getASAdvancedSearch().isActive()
+              || advancedSearchDialog.getBFSAdvancedSearch().isActive());
     }
 
     private void close() {
@@ -1017,6 +1473,15 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         unitColumnModel.setColumnVisible(bvColumn, !showPV);
     }
 
+    /**
+     * Toggles the Battlefield Support asset cost column between the asset's cost in Battle Value ("BFS BV") and its
+     * cost in Battlefield Support Points ("BSP").
+     */
+    private void toggleAssetCost(boolean showBsp) {
+        unitColumnModel.setColumnVisible(assetBspColumn, showBsp);
+        unitColumnModel.setColumnVisible(assetBvColumn, !showBsp);
+    }
+
     private void toggleVtl(boolean showVTL) {
         unitColumnModel.setColumnVisible(rulesLevelColumn, !showVTL);
         unitColumnModel.setColumnVisible(variableRulesLevelColumn, showVTL);
@@ -1033,11 +1498,13 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
         private static final int COL_WEIGHT = 2;
         private static final int COL_BV = 3;
         private static final int COL_PV = 4;
-        private static final int COL_YEAR = 5;
-        private static final int COL_COST = 6;
-        private static final int COL_LEVEL = 7;
-        private static final int COL_VTL = 8;
-        private static final int N_COL = 9;
+        private static final int COL_ASSET_BV = 5;
+        private static final int COL_ASSET_BSP = 6;
+        private static final int COL_YEAR = 7;
+        private static final int COL_COST = 8;
+        private static final int COL_LEVEL = 9;
+        private static final int COL_VTL = 10;
+        private static final int N_COL = 11;
 
         private MekSummary[] data = new MekSummary[0];
 
@@ -1068,6 +1535,8 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
                 case COL_WEIGHT -> I18n.getTextAt("megamek.client.messages", "MekView.column.weight");
                 case COL_BV -> I18n.getTextAt("megamek.client.messages", "MekView.column.bv");
                 case COL_PV -> I18n.getTextAt("megamek.client.messages", "MekView.column.pv");
+                case COL_ASSET_BV -> I18n.getTextAt("megamek.client.messages", "MekView.column.bfsBV");
+                case COL_ASSET_BSP -> I18n.getTextAt("megamek.client.messages", "MekView.column.bsp");
                 case COL_YEAR -> I18n.getTextAt("megamek.client.messages", "MekView.column.year");
                 case COL_COST -> I18n.getTextAt("megamek.client.messages", "MekView.column.price");
                 case COL_LEVEL -> I18n.getTextAt("megamek.client.messages", "MekView.column.rulesLevel");
@@ -1109,35 +1578,25 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
                     }
                 }
                 return ms.getTons();
+
             } else if (col == COL_BV) {
-                // This code allows for Gunnery and BV to be read from the UI, and update the BV values in
-                // the table as a result
-                int gunnery = 4;
-                int piloting = 5;
-                if (textGunnery.getText().matches("\\d+")) {
-                    gunnery = Integer.parseInt(textGunnery.getText());
-                    if (gunnery > 8) {
-                        gunnery = 4;
-                    }
-
+                // Standalone assets have no Battle Value of their own (their cost lives in the asset cost column); a
+                // blank BV cell distinguishes them at a glance from linked units that show both.
+                if (ms.isBattlefieldSupportAsset()) {
+                    return 0;
                 }
-                if (textPilot.getText().matches("\\d+")) {
-                    piloting = Integer.parseInt(textPilot.getText());
-                    if (piloting > 8) {
-                        piloting = 5;
-                    }
-                }
-
+                int gunnery = parseSkillValue(textGunnery, 4);
+                int piloting = parseSkillValue(textPilot, 5);
                 double gp_multiply = BVCalculator.bvSkillMultiplier(gunnery, piloting);
                 return (int) Math.round(ms.getBV() * gp_multiply);
+
             } else if (col == COL_PV) {
-                // This code allows for Gunnery to be read from the UI, and update the PV values
-                // in the table as a result
-                // It uses Gunnery as the skill
-                int gunnery = 4;
-                if (textGunnery.getText().matches("\\d+")) {
-                    gunnery = Integer.parseInt(textGunnery.getText());
+                // Point Value is an Alpha Strike concept; assets have none, so their PV cell is blank.
+                if (ms.isBattlefieldSupportAsset()) {
+                    return 0;
                 }
+                //FIXME It uses Gunnery as the skill - should be improved to show an AS "Skill" instead
+                int gunnery = parseSkillValue(textGunnery, 4);
 
                 double modifier;
                 if (gunnery == 4) {
@@ -1160,10 +1619,18 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
                     modifier = 1;
                 }
                 return (int) Math.round(ms.getPointValue() * modifier);
+            } else if (col == COL_ASSET_BV) {
+                // The asset's cost expressed in Battle Value, shown on asset rows and base units that have a linked
+                // asset; 0 (rendered blank) for units with no asset form. Reflects the selected Regular/Veteran skill.
+                return assetCostBv(assetSummaryFor(ms));
+            } else if (col == COL_ASSET_BSP) {
+                // The asset's cost in Battlefield Support Points (BV / 20); 0 (rendered blank) when there is no asset.
+                int bv = assetCostBv(assetSummaryFor(ms));
+                return (bv == 0) ? 0 : bv / BattlefieldSupportAsset.BV_PER_BSP;
             } else if (col == COL_YEAR) {
                 return ms.getYear();
             } else if (col == COL_COST) {
-                return ms.getCost();
+                return getDisplayedPrice(ms);
             } else if (col == COL_LEVEL) {
                 return ms.getLevel();
             } else if (col == COL_VTL) {
@@ -1219,6 +1686,99 @@ public abstract class AbstractUnitSelectorDialog extends JDialog implements Runn
                 text = String.format(MegaMek.getMMOptions().getLocale(), "%,d ", price);
             }
             return super.getTableCellRendererComponent(table, text, isSelected, hasFocus, row, column);
+        }
+    }
+
+    /** Renderer for the Battlefield Support asset cost columns: right-aligned, blank when the unit has no asset. */
+    public class AssetCostRenderer extends DefaultTableCellRenderer {
+
+        public AssetCostRenderer() {
+            setHorizontalAlignment(JLabel.CENTER);
+        }
+
+        @Override
+        public Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected, boolean hasFocus,
+              int row, int column) {
+
+            String text = "";
+            if ((value instanceof Integer cost) && (cost != 0)) {
+                text = String.format(MegaMek.getMMOptions().getLocale(), "%,d", cost);
+                // Mark a Regular cost shown in place of a missing Veteran cost with an asterisk.
+                int modelRow = table.convertRowIndexToModel(row);
+                MekSummary asset = assetSummaryFor(unitModel.getMekSummary(modelRow));
+                if (isAssetCostVeteranFallback(asset)) {
+                    text += "*";
+                }
+            }
+            return super.getTableCellRendererComponent(table, text, isSelected, hasFocus, row, column);
+        }
+    }
+
+    /**
+     * Renderer for the BV and PV columns: centered, but blank for Battlefield Support Asset rows, which have no BV or
+     * PV of their own (their cost lives in the asset cost column; PV is an Alpha Strike concept).
+     */
+    public class BvPvRenderer extends DefaultTableCellRenderer {
+
+        public BvPvRenderer() {
+            setHorizontalAlignment(JLabel.CENTER);
+        }
+
+        @Override
+        public Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected, boolean hasFocus,
+              int row, int column) {
+
+            Object display = value;
+            int modelRow = table.convertRowIndexToModel(row);
+            MekSummary ms = unitModel.getMekSummary(modelRow);
+            if ((ms != null) && ms.isBattlefieldSupportAsset()) {
+                display = "";
+            }
+            return super.getTableCellRendererComponent(table, display, isSelected, hasFocus, row, column);
+        }
+    }
+
+    /**
+     * Refreshes the table's BV/PV columns and the preview's Analysis tab when gunnery/piloting is
+     * changed.
+     */
+    private class GPDocumentListener implements DocumentListener {
+        @Override
+        public void changedUpdate(DocumentEvent e) {
+            refreshSkillAdjustedColumns();
+        }
+
+        @Override
+        public void insertUpdate(DocumentEvent e) {
+            refreshSkillAdjustedColumns();
+        }
+
+        @Override
+        public void removeUpdate(DocumentEvent e) {
+            refreshSkillAdjustedColumns();
+        }
+    }
+
+    /**
+     * Refreshes the skill-adjusted columns (BV and asset cost) after a skill input change, unless refresh is currently
+     * suppressed to coalesce a batch of changes into a single refresh (see {@link #toggleGP()}).
+     */
+    private void refreshSkillAdjustedColumns() {
+        if (!suppressSkillRefresh) {
+            sorter.allRowsChanged();
+            panePreview.setAnalysisGunnery(parseSkillValue(textGunnery, 4));
+        }
+    }
+
+    private int parseSkillValue(JTextField field, int defaultValue) {
+        try {
+            int value = Integer.parseInt(field.getText());
+            boolean valid = value >= 0 && value <= 8;
+            field.putClientProperty(FlatClientProperties.OUTLINE, valid ? null : FlatClientProperties.OUTLINE_ERROR);
+            return valid ? value : defaultValue;
+        } catch (NumberFormatException ignored) {
+            field.putClientProperty(FlatClientProperties.OUTLINE, FlatClientProperties.OUTLINE_ERROR);
+            return defaultValue;
         }
     }
 }

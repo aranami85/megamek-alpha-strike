@@ -1,9 +1,9 @@
 @echo off
 rem build.bat - compiles the Alpha Strike mode into megamek-as-classes.jar
-rem Usage: build.bat "C:\path\to\MegaMek-0.51.0"     (needs the Java 21 JDK: javac and jar)
+rem Usage: build.bat "C:\path\to\MegaMek-0.51.01"     (needs the Java 21 JDK: javac and jar)
 setlocal
 set "MM=%~1"
-if "%MM%"=="" set /p "MM=Your MegaMek 0.51.0 folder (the one with MegaMek.jar): "
+if "%MM%"=="" set /p "MM=Your MegaMek 0.51.01 folder (the one with MegaMek.jar): "
 if not exist "%MM%\MegaMek.jar" (
   echo MegaMek.jar not found in "%MM%"
   exit /b 1

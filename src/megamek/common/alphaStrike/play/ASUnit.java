@@ -88,7 +88,20 @@ public class ASUnit implements InGameObject, Serializable {
           F_FR = 1 << 16,       // fire resistant: no heat from HT attacks [p. 78]
           F_MISSILE = 1 << 17,  // has IF / SRM / LRM (what AMS stops)
           F_REAR = 1 << 18,     // rear-firing weapons: REAR#/#/# [p. 79]
-          F_TUR = 1 << 19;      // turret: TUR(#/#/#) attacks outside the front arc [p. 80]
+          F_TUR = 1 << 19,      // turret: TUR(#/#/#) attacks outside the front arc [p. 80]
+          F_TAG = 1 << 20,      // target acquisition gear: -1 to indirect artillery it spots within 24" [p. 47]
+          F_LTAG = 1 << 21,     // light TAG: the same within 6"
+          F_C3EM = 1 << 22;     // C3 emergency master: takes over when the network's master is lost [p. 81]
+
+    /**
+     * Artillery types [pp. 47, 76], in the order the AI programs number them (1-13): Arrow IV (IS, Clan), battle
+     * armor tube artillery, cruise missiles 50 / 70 / 90 / 120, Thumper, Sniper, Long Tom, and the Thumper,
+     * Sniper and Long Tom cannons.
+     */
+    public static final BattleForceSUA[] ART_TYPES = { BattleForceSUA.ARTAIS, BattleForceSUA.ARTAC,
+          BattleForceSUA.ARTBA, BattleForceSUA.ARTCM5, BattleForceSUA.ARTCM7, BattleForceSUA.ARTCM9,
+          BattleForceSUA.ARTCM12, BattleForceSUA.ARTT, BattleForceSUA.ARTS, BattleForceSUA.ARTLT,
+          BattleForceSUA.ARTTC, BattleForceSUA.ARTSC, BattleForceSUA.ARTLTC };
 
     // C3 [pp. 80-82]
     public static final int C3_NONE = 0, C3_MASTER = 1, C3_SLAVE = 2, C3_IMPROVED = 3, C3_NOVA = 4;
@@ -126,7 +139,24 @@ public class ASUnit implements InGameObject, Serializable {
           K_AM = 2048,                          // anti-'Mech (AM): infantry that can attack units next to it
           K_MEC = 4096,                         // battle armor that can ride outside an Omni unit [p. 78]
           K_XMEC = 8192,                        // battle armor that can ride outside any 'Mech or ground vehicle
-          K_OMNI = 16384;                       // Omni unit: carries one MEC battle armor outside [p. 78]
+          K_OMNI = 16384,                       // Omni unit: carries one MEC battle armor outside [p. 78]
+          K_LG = 32768,                         // Large (LG): superheavy 'Mech or large support vehicle [p. 64]
+          K_QUAD = 65536,                       // four-legged 'Mech: going hull down costs 2" [p. 38]
+          // optional special abilities [pp. 82-91]
+          K_BHJ2 = 1 << 17,                     // HarJel II: +1 armor back each End Phase (armor left)
+          K_BHJ3 = 1 << 18,                     // HarJel III: +2
+          K_ACI = 1 << 19,                      // has AC or IATM (what ballistic-reinforced armor resists)
+          K_ABA = 1 << 20,                      // ablative armor (tasers / armor-piercing ammo: not in yet)
+          K_BRA = 1 << 21,                      // ballistic-reinforced armor: AC / IATM / IF / LRM / SRM halved
+          K_IRA = 1 << 22,                      // impact-resistant armor: physical -1, crit roll +1
+          K_RCA = 1 << 23,                      // reactive armor: area / artillery / flak half, missiles less
+          K_RFA = 1 << 24,                      // reflective armor: energy half, physical / area double, crit +2
+          K_REL = 1 << 25,                      // re-engineered lasers: ignore reflective armor, CR only -1
+          K_RHS = 1 << 26,                      // radical heat sinks: -1 heat in the End Phase (1 on 1d6 = gone)
+          K_ECS = 1 << 27,                      // RISC emergency coolant: -2 heat at 4 (1 on 1d6 = gone + engine)
+          K_SUPPORT = 1 << 28,                  // support vehicle (TSEMP effect roll +2) [p. 91]
+          K_BT = 1 << 29,                       // booby trap: blows itself up instead of attacking [p. 84]
+          K_DUN = 1 << 30;                      // dune buggy (DUN): wheeled, sand costs nothing extra [p. 59]
 
     private int id = Entity.NONE;
     private int ownerId = -1;
@@ -156,6 +186,68 @@ public class ASUnit implements InGameObject, Serializable {
     /** REAR and TUR damage S/M/L, also times two. */
     private final int[] rearTimes2 = new int[3];
     private final int[] turTimes2 = new int[3];
+    /** Indirect fire IF# damage times two (0 = no IF; 1 = "0*") [p. 78]. */
+    public int ifTimes2;
+    /**
+     * Artillery: up to three types, one byte each (type 1-13 in the high 4 bits, how many in the low 4), the
+     * first type in the lowest byte. 0 = no artillery.
+     */
+    public int artPacked;
+    /**
+     * Narc beacons (SNARC#, CNARC#, INARC#) [pp. 78-79]: how many in the low 4 bits, the longest range band (0 = Short
+     * for CNARC, 1 = Medium) above that. 0 = none.
+     */
+    public int narcPacked;
+    /** FLK S/M/L and TOR S/M/L damage times two, one byte each (S lowest); 0 = none [pp. 78-79]. */
+    public int flakPacked, torPacked;
+    /** The larger of LRM / SRM at S/M/L, times two, one byte each (for reactive armor) [p. 88]. */
+    public int mslPacked;
+    /** AC, LRM and SRM damage x2 at S/M/L, a byte each - for alternate munitions [pp. 143-151]. */
+    public int acPacked, lrmPacked, srmPacked;
+    /** INARC (iNarc pods: haywire); TSMX / TSI (anti-TSM warheads hurt it more). */
+    public boolean iNarc, tsmTarget;
+    /** Alternate munitions loaded (ASAmmo: 4 bits per kind, 0 = standard) [p. 143]. */
+    public int ammo;
+    /** Haywire pod hit this turn (it can't spot next turn) / turns left it can't spot for indirect fire. */
+    public boolean haywirePending;
+    public int haywireTurns;
+    /** Painted by an enemy's TAG / LTAG this turn: homing rounds and semi-guided LRMs aim at it [p. 47]. */
+    public boolean painted;
+    /** Homing rounds fired this turn, resolved at the end of the Combat Phase: {artillery type, ammo, key, hex}. */
+    public java.util.List<int[]> homingShots;
+    /** Inferno heat already taken this turn (at most 2 a turn from infernos) [p. 150]. */
+    public int infernoHeat;
+    /** Searchlight (SRCH): lit in darkness, it ignores darkness and lights up everything within 2" [p. 62]. */
+    public boolean searchlight;
+    /** Its searchlight is on (switched in the End Phase when asked: lightSwitch) [p. 62]. */
+    public boolean lightsOn, lightSwitch;
+    /** Move lost to the wind this turn (inches), and true if that left it only 2": move or attack, not both [p. 63]. */
+    public int windLoss;
+    public boolean windPinned;
+    /**
+     * Bogged down [p. 60]: stuck in mud, swamp, snow...; true after a failed bog down roll until a roll to get out
+     * succeeds (attacks against it ignore its TMM). boggedJump: it landed there with a jump (a jump gets it out);
+     * sunk: inches sunk into quicksand.
+     */
+    public boolean bogged, boggedJump;
+    public int sunk;
+    /** Got out of a bog this turn (no second roll when it starts moving); sinking: failed to get out of quicksand. */
+    public boolean escapedBog, sinking;
+    /** Went through fire this turn: +1 heat in the End Phase (heat scale), or took its 1 damage (others) [p. 167]. */
+    public boolean fireHeat, fireHurt;
+    /** Low gravity: extra Move it got (ground / jump inches) and turns in a row it used it (3rd = MP hit) [p. 62]. */
+    public int gravityBonus, gravityJumpBonus, gravityTurns;
+    /**
+     * Tasers and TSEMPs [pp. 90-91], 4 bits each: 'Mech tasers (MTAS#, per turn), battle armor tasers (BTAS#, per
+     * game), TSEMP# (per turn) and one-shot TSEMP-O# (per game). 0 = none.
+     */
+    public int tasPacked;
+    /**
+     * Optional special abilities switched off in AS Settings: flags and kind bits that don't count, and no artillery /
+     * Narc (see applyRules).
+     */
+    public int offFlags, offKinds;
+    public boolean artOff, narcOff, empOff, ammoOff;
 
     // the game state
     public Coords position;            // null = not deployed
@@ -184,6 +276,37 @@ public class ASUnit implements InGameObject, Serializable {
     public int carrierRef;
     /** Riding outside (mechanized battle armor, MEC / XMEC) rather than inside a transport bay (IT). */
     public boolean external;
+    /**
+     * A charge or death from above declared this turn [p. 46]: the target's id + 1 (0 = none; +1 so older saves read
+     * as "none"), and the inches moved to get there. A jump makes it a DFA, a ground move a charge.
+     */
+    public int specialRef, specialInches;
+    /**
+     * Spotting for indirect fire this turn [p. 41]: the target's id + 1 (0 = not spotting). A spotter spots one
+     * target a turn, for any number of indirect attacks; its own weapon attacks that turn are +1.
+     */
+    public int spotRef;
+    /** Hit by a Narc / iNarc beacon: +1 damage from IF, LRM and SRM attacks for the rest of the game [p. 78]. */
+    public boolean narced;
+    /** Stealth (STL) switched off [p. 79], and a switch asked for this turn (it happens in the End Phase). */
+    public boolean stealthOff, stealthSwitch;
+    /**
+     * C3 emergency master [p. 81]: 0 = waiting, 1-2 = running as the network's master (turns left), -1 = burnt out
+     * (no longer in the network).
+     */
+    public int emergency;
+    /** Hull down [p. 38]: +1 to be hit (not from the rear), half height, weaker attacks; moving costs 4" first. */
+    public boolean hullDown;
+    /** Coolant used up: 1 = radical heat sinks (RHS), 2 = emergency coolant (ECS) [p. 88]. */
+    public int coolantOff;
+    /**
+     * Taser / TSEMP effects [pp. 90-91]: a hit this turn waits for the End Phase (pending 1 = interference, 2 = shut
+     * down), then lasts through the next turn (empTurns 1; empShut = shut down, otherwise +1 to its attacks).
+     */
+    public int empPending, empTurns;
+    public boolean empShut;
+    /** One-shot weapons used: battle armor tasers in the low byte, one-shot TSEMPs in the next. */
+    public int oneShotsUsed;
     public int mode = STAND;
     public int ovUsed, incomingHeat;
     public final List<Integer> pendingCrits = new ArrayList<>();
@@ -249,6 +372,44 @@ public class ASUnit implements InGameObject, Serializable {
                 fill(turTimes2, tdv);
             }
         }
+        int art = 0;
+        int shift = 0;
+        for (int t = 0; (t < ART_TYPES.length) && (shift < 24); t++) {
+            if (element.hasSUA(ART_TYPES[t])) {
+                int n = Math.max(1, Math.min(15, intSua(element, ART_TYPES[t])));
+                art |= (((t + 1) << 4) | n) << shift;
+                shift += 8;
+            }
+        }
+        artPacked = art;
+        f |= has(element, BattleForceSUA.TAG) ? F_TAG : 0;
+        f |= has(element, BattleForceSUA.LTAG) ? F_LTAG : 0;
+        f |= has(element, BattleForceSUA.C3EM) ? F_C3EM : 0;
+        int narcs = intSua(element, BattleForceSUA.SNARC) + intSua(element, BattleForceSUA.INARC)
+              + intSua(element, BattleForceSUA.CNARC);
+        if (narcs > 0) {
+            boolean medium = has(element, BattleForceSUA.SNARC) || has(element, BattleForceSUA.INARC);
+            narcPacked = Math.min(narcs, 15) | ((medium ? 1 : 0) << 4);
+        }
+        tasPacked = Math.min(15, intSua(element, BattleForceSUA.MTAS)) | (Math.min(15, intSua(element,
+              BattleForceSUA.BTAS)) << 4) | (Math.min(15, intSua(element, BattleForceSUA.TSEMP)) << 8)
+              | (Math.min(15, intSua(element, BattleForceSUA.TSEMPO)) << 12);
+        flakPacked = packed(element, BattleForceSUA.FLK);
+        int lrm = packed(element, BattleForceSUA.LRM);
+        int srm = packed(element, BattleForceSUA.SRM);
+        lrmPacked = lrm;
+        srmPacked = srm;
+        acPacked = packed(element, BattleForceSUA.AC);
+        iNarc = has(element, BattleForceSUA.INARC);
+        tsmTarget = has(element, BattleForceSUA.TSMX) || has(element, BattleForceSUA.TSI);
+        for (int band = 0; band < 3; band++) {
+            int v = Math.max((lrm >> (8 * band)) & 0xFF, (srm >> (8 * band)) & 0xFF);
+            mslPacked |= v << (8 * band);
+        }
+        torPacked = packed(element, BattleForceSUA.TOR);
+        if (element.hasSUA(BattleForceSUA.IF) && (element.getSUA(BattleForceSUA.IF) instanceof ASDamage ifd)) {
+            ifTimes2 = ifd.minimal ? 1 : 2 * ifd.damage;
+        }
         flags = f;
         angelEcm = has(element, BattleForceSUA.AECM);
         novaEcm = has(element, BattleForceSUA.NOVA);
@@ -267,7 +428,7 @@ public class ASUnit implements InGameObject, Serializable {
             c3Type = C3_MASTER;
         } else if (has(element, BattleForceSUA.C3S) || has(element, BattleForceSUA.C3BSS)
               || has(element, BattleForceSUA.C3EM)) {
-            c3Type = C3_SLAVE;           // (an emergency master works as a slave until it takes over - not modelled)
+            c3Type = C3_SLAVE;           // (an emergency master works as a slave until it takes over [p. 81])
         } else {
             c3Type = C3_NONE;
         }
@@ -297,6 +458,23 @@ public class ASUnit implements InGameObject, Serializable {
         k |= (element.isBattleArmor() && has(element, BattleForceSUA.MEC)) ? K_MEC : 0;
         k |= (element.isBattleArmor() && has(element, BattleForceSUA.XMEC)) ? K_XMEC : 0;
         k |= has(element, BattleForceSUA.OMNI) ? K_OMNI : 0;
+        k |= (has(element, BattleForceSUA.LG) || has(element, BattleForceSUA.VLG) || has(element, BattleForceSUA.SLG))
+              ? K_LG : 0;
+        k |= element.isQuadMek() ? K_QUAD : 0;
+        k |= has(element, BattleForceSUA.BHJ2) ? K_BHJ2 : 0;
+        k |= has(element, BattleForceSUA.BHJ3) ? K_BHJ3 : 0;
+        k |= (has(element, BattleForceSUA.AC) || has(element, BattleForceSUA.IATM)) ? K_ACI : 0;
+        k |= has(element, BattleForceSUA.ABA) ? K_ABA : 0;
+        k |= has(element, BattleForceSUA.BRA) ? K_BRA : 0;
+        k |= has(element, BattleForceSUA.IRA) ? K_IRA : 0;
+        k |= has(element, BattleForceSUA.RCA) ? K_RCA : 0;
+        k |= has(element, BattleForceSUA.RFA) ? K_RFA : 0;
+        k |= has(element, BattleForceSUA.REL) ? K_REL : 0;
+        k |= has(element, BattleForceSUA.RHS) ? K_RHS : 0;
+        k |= has(element, BattleForceSUA.ECS) ? K_ECS : 0;
+        k |= element.isSupportVehicle() ? K_SUPPORT : 0;
+        k |= has(element, BattleForceSUA.BT) ? K_BT : 0;
+        k |= has(element, BattleForceSUA.DUN) ? K_DUN : 0;
         kind = k;
         airborne = motive == MOT_VTOL;            // VTOLs start in the air (their height is set when they're placed)
         itCapacity = intSua(element, BattleForceSUA.IT);
@@ -308,6 +486,7 @@ public class ASUnit implements InGameObject, Serializable {
         moveIn = baseMove;
         jumpIn = baseJump;
         tmm = baseTmm;
+        searchlight = has(element, BattleForceSUA.SRCH);
     }
 
     /** Movement type from the card's movement code [p. 35] ("" 'Mechs, t, w, h, n, s, v, g, r...). */
@@ -366,6 +545,50 @@ public class ASUnit implements InGameObject, Serializable {
         return carrierRef - 1;
     }
 
+    /** True if the unit spots a target for indirect fire this turn. */
+    public boolean spotting() {
+        return spotRef != 0;
+    }
+
+    /** The id of the unit this one spots for indirect fire (only when spotting()). */
+    public int spotTargetId() {
+        return spotRef - 1;
+    }
+
+    /** The artillery types it carries (1-13, see ART_TYPES), first type first; empty = none. */
+    public int[] artTypes() {
+        int art = artPackedNow();
+        int n = 0;
+        for (int k = 0; k < 3; k++) {
+            n += (((art >> (8 * k)) & 0xF0) != 0) ? 1 : 0;
+        }
+        int[] out = new int[n];
+        for (int k = 0; k < n; k++) {
+            out[k] = (art >> ((8 * k) + 4)) & 0xF;
+        }
+        return out;
+    }
+
+    /** How many artillery pieces of the k-th type it carries (ART-S2 = 2). */
+    public int artCount(int k) {
+        return (artPacked >> (8 * k)) & 0xF;
+    }
+
+    /** Indirect fire damage now (IF#, 0.5 = "0*"), after weapon hits [pp. 50, 78]; 0 = no IF. */
+    public double indirectDamage() {
+        return reduced(ifTimes2 / 2.0);
+    }
+
+    /** True if the unit declared a charge or death from above this turn. */
+    public boolean hasSpecial() {
+        return specialRef != 0;
+    }
+
+    /** The id of the unit this one charges / DFAs (only when hasSpecial()). */
+    public int specialTargetId() {
+        return specialRef - 1;
+    }
+
     /** True for conventional infantry and battle armor. */
     public boolean isInfantry() {
         return (kind & K_INF) != 0;
@@ -379,6 +602,11 @@ public class ASUnit implements InGameObject, Serializable {
     /** True for conventional infantry (not battle armor). */
     public boolean isConventionalInfantry() {
         return (kind & (K_INF | K_BA)) == K_INF;
+    }
+
+    /** True for a Large unit (LG, VLG, SLG). */
+    public boolean isLarge() {
+        return (kind & K_LG) != 0;
     }
 
     /** True for a ProtoMech. */
@@ -401,7 +629,14 @@ public class ASUnit implements InGameObject, Serializable {
         if (airborne) {
             return ASBoard.airStand(alt);
         }
-        return ((motiveNow() == MOT_LEGS) && !isSmall()) ? ASBoard.STAND_MEK : ASBoard.STAND_VEHICLE;
+        boolean large = isLarge();               // superheavy 'Mechs 3 levels tall, large support vehicles 2 [p. 71]
+        if ((motiveNow() == MOT_LEGS) && !isSmall()) {
+            if (hullDown) {
+                return ASBoard.STAND_MEK_LOW;    // hull down: half height (1 level) [p. 38]
+            }
+            return large ? ASBoard.STAND_SUPERHEAVY : ASBoard.STAND_MEK;
+        }
+        return (large && !hullDown) ? ASBoard.STAND_LARGE_VEHICLE : ASBoard.STAND_VEHICLE;
     }
 
     private static void fill(int[] times2, ASDamageVector v) {
@@ -409,6 +644,84 @@ public class ASUnit implements InGameObject, Serializable {
         for (int i = 0; i < 3; i++) {
             times2[i] = (b[i] == null) ? 0 : (b[i].minimal ? 1 : 2 * b[i].damage);
         }
+    }
+
+    /** S/M/L damage times two of a damage-vector special (FLK, TOR), one byte each; 0 = none. */
+    private static int packed(AlphaStrikeElement e, BattleForceSUA sua) {
+        if (!e.hasSUA(sua) || !(e.getSUA(sua) instanceof ASDamageVector v)) {
+            return 0;
+        }
+        int[] t = new int[3];
+        fill(t, v);
+        return Math.min(t[0], 255) | (Math.min(t[1], 255) << 8) | (Math.min(t[2], 255) << 16);
+    }
+
+    /** FLK damage on the card at band 0/1/2 (0.5 = "0*"), before weapon hits. */
+    public double baseFlak(int band) {
+        return ((flakPacked >> (8 * band)) & 0xFF) / 2.0;
+    }
+
+    /** TOR damage on the card at band 0/1/2 (0.5 = "0*"), before weapon hits. */
+    public double baseTorpedo(int band) {
+        return ((torPacked >> (8 * band)) & 0xFF) / 2.0;
+    }
+
+    /** FLK damage at band 0/1/2 now (weapon hits count against it too). */
+    public double flakAt(int band) {
+        return reduced(baseFlak(band));
+    }
+
+    /** TOR damage at band 0/1/2 now (weapon hits count against it too). */
+    public double torpedoAt(int band) {
+        return reduced(baseTorpedo(band));
+    }
+
+    /** How many Narc / iNarc beacons it can fire a turn (0 = none). */
+    public int narcCount() {
+        return narcOff ? 0 : (narcPacked & 0xF);
+    }
+
+    /** The longest range band its Narc reaches: 0 = Short (CNARC), 1 = Medium (SNARC, INARC). */
+    public int narcBand() {
+        return narcPacked >> 4;
+    }
+
+    /**
+     * True if the unit can go hull down [p. 38]: 'Mechs, ProtoMechs, infantry and tracked / wheeled vehicles on the
+     * ground (not flying, not aboard a transport).
+     */
+    public boolean canHullDown() {
+        int m = motiveNow();
+        return !airborne && !isFlyer() && !aboard() && ((m == MOT_LEGS) || (m == MOT_TRACKED) || (m == MOT_WHEELED));
+    }
+
+    /** Move it costs to go hull down or to get up again, in hexes: 2" (1 hex) for infantry and quads, else 4". */
+    public int hullDownHexes() {
+        return (isInfantry() || ((kind & K_QUAD) != 0)) ? 1 : 2;
+    }
+
+    /**
+     * An attack value while hull down [p. 38]: 'Mechs -1 (at least 0* if it wasn't 0), others half (rounded down).
+     * Vehicles only use their turret (see ASEngine).
+     */
+    public double hullDownDamage(double d) {
+        if (!hullDown || (d <= 0) || isVehicle()) {
+            return d;
+        }
+        if (usesHeat()) {                        // ('Mechs: the units with a heat scale)
+            return (d >= 2) ? (int) d - 1 : 0.5;
+        }
+        return (d >= 1) ? Math.floor(((int) d) / 2.0) : 0;
+    }
+
+    /** True while its stealth (STL) works: it has it and hasn't switched it off [p. 79]. */
+    public boolean stealthOn() {
+        return has(F_STL) && !stealthOff;
+    }
+
+    /** True if it can switch its stealth off and on (non-infantry units with STL) [p. 79]. */
+    public boolean canSwitchStealth() {
+        return has(F_STL) && !isInfantry();
     }
 
     /** REAR damage at band 0/1/2 (0.5 = "0*"); weapon hits count against it too. */
@@ -468,7 +781,118 @@ public class ASUnit implements InGameObject, Serializable {
 
     /** True if the unit has this special ability (one of the F_ flags). */
     public boolean has(int flag) {
-        return (flags & flag) != 0;
+        return (flags & ~offFlags & flag) != 0;
+    }
+
+    /** True if the unit has this kind bit (K_*), unless it is an optional ability switched off in AS Settings. */
+    public boolean hasKind(int k) {
+        return (kind & ~offKinds & k) != 0;
+    }
+
+    /**
+     * Switches off the optional special abilities [pp. 82-91] the AS Settings left out (artillery and TAG, Narc,
+     * C3 emergency master, special armor, coolant and HarJel). Safe to call again.
+     *
+     * @param r the game's rules
+     */
+    public void applyRules(ASRules r) {
+        artOff = r.noArtillery;
+        narcOff = r.noNarc;
+        empOff = r.noTasers;
+        ammoOff = !r.altAmmo;
+        offFlags = (r.noArtillery ? (F_TAG | F_LTAG) : 0) | (r.noC3Emergency ? F_C3EM : 0);
+        offKinds = (r.noSpecialArmor ? (K_ABA | K_BRA | K_IRA | K_RCA | K_RFA | K_REL) : 0)
+              | (r.noCoolant ? (K_RHS | K_ECS | K_BHJ2 | K_BHJ3) : 0) | (r.noTasers ? K_BT : 0);
+    }
+
+    /** Tasers and TSEMPs it may use (0 = none or switched off), packed as tasPacked. */
+    public int tasPackedNow() {
+        return empOff ? 0 : tasPacked;
+    }
+
+    /** 'Mech tasers (shots a turn). */
+    public int mtas() {
+        return tasPackedNow() & 0xF;
+    }
+
+    /** Battle armor taser shots left this game. */
+    public int btasLeft() {
+        return Math.max(0, ((tasPackedNow() >> 4) & 0xF) - (oneShotsUsed & 0xFF));
+    }
+
+    /** TSEMP shots a turn. */
+    public int tsemp() {
+        return (tasPackedNow() >> 8) & 0xF;
+    }
+
+    /** One-shot TSEMP shots left this game. */
+    public int tsempOneShotsLeft() {
+        return Math.max(0, ((tasPackedNow() >> 12) & 0xF) - ((oneShotsUsed >> 8) & 0xFF));
+    }
+
+    /** +1 to its attacks while it suffers taser / TSEMP interference [pp. 90-91]. */
+    public int empMod() {
+        return ((empTurns > 0) && !empShut) ? 1 : 0;
+    }
+
+    /** The artillery the unit may use (0 = none, or switched off in AS Settings), packed as artPacked. */
+    public int artPackedNow() {
+        return artOff ? 0 : artPacked;
+    }
+
+    /** True if the card has an AC special (any damage). */
+    public boolean hasAc() {
+        return acPacked != 0;
+    }
+
+    /** True if the card has an LRM special. */
+    public boolean hasLrm() {
+        return lrmPacked != 0;
+    }
+
+    /** True if the card has an SRM special. */
+    public boolean hasSrm() {
+        return srmPacked != 0;
+    }
+
+    /**
+     * AC (ASAmmo.AC), LRM or SRM damage at band 0/1/2 now (0.5 = "0*"), weapon hits counted.
+     *
+     * @param kind ASAmmo.AC, ASAmmo.LRM or ASAmmo.SRM
+     * @param band 0/1/2
+     *
+     * @return the damage
+     */
+    public double specialAt(int kind, int band) {
+        int packed = switch (kind) {
+            case ASAmmo.AC -> acPacked;
+            case ASAmmo.LRM -> lrmPacked;
+            case ASAmmo.SRM -> srmPacked;
+            default -> 0;
+        };
+        return reduced(((packed >> (8 * band)) & 0xFF) / 2.0);
+    }
+
+    /** The alternate munitions it may use (0 = none, or the optional rule is off). */
+    public int ammoNow() {
+        return ammoOff ? 0 : ammo;
+    }
+
+    /** All its artillery types (1-13), even with artillery switched off. */
+    public int[] artTypesAll() {
+        java.util.List<Integer> out = new java.util.ArrayList<>();
+        for (int k = 0; k < 3; k++) {
+            int t = (artPacked >> ((8 * k) + 4)) & 0xF;
+            if (t != 0) {
+                out.add(t);
+            }
+        }
+        return out.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    /** The larger of LRM / SRM at this band (0.5 = "0*"; 0 = neither) [p. 88]. */
+    public double missileAt(int band) {
+        return ((mslPacked >> (8 * band)) & 0xFF) / 2.0;
     }
 
     /** True until the unit is removed from the battlefield (a unit destroyed this turn is still alive). */
@@ -482,7 +906,14 @@ public class ASUnit implements InGameObject, Serializable {
         if (has(F_TSM) && (heat >= 1)) {
             loss = (heat == 1) ? -2 : loss - 2;     // TSM: +2" when hot, and heat 1 costs nothing [p. 79]
         }
-        return Math.max(moveIn - loss, 0);
+        int m = moveIn - loss;
+        if (windLoss > 0) {
+            m -= windLoss;
+            if (windPinned) {
+                m = Math.max(m, 2);              // wind took it all: 2" (then no attack) [p. 63]
+            }
+        }
+        return Math.max(m, 0);
     }
 
     /** True if the unit can't move at all (shut down, crew stunned, or no Move left). */
@@ -505,8 +936,8 @@ public class ASUnit implements InGameObject, Serializable {
         if ((mode == IMMOBILE) || shutdown || (stunned > 0)) {
             return r.targetImmobile;
         }
-        if ((mode == STAND) || (mode == MINIMUM)) {
-            return 0;
+        if ((mode == STAND) || (mode == MINIMUM) || bogged) {
+            return 0;                            // (bogged down: attacks ignore its TMM [p. 60])
         }
         int t = tmm;
         if (mode == JUMP) {

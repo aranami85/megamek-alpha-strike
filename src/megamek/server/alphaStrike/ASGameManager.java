@@ -97,6 +97,11 @@ public final class ASGameManager extends AbstractGameManager {
 
     private record PendingPacket(int recipient, Packet packet) {}
 
+    /**
+     * Packets waiting to go out together. Players can (re)connect at the same moment on different threads, so
+     * everything that adds to or sends this list is synchronized (in 0.7.12.1 two players reconnecting at once to a
+     * loaded game could lose the map).
+     */
     private final List<PendingPacket> pendingPackets = new ArrayList<>();
 
     @Override
@@ -117,7 +122,7 @@ public final class ASGameManager extends AbstractGameManager {
     // --- packets ---------------------------------------------------------------------------------
 
     @Override
-    public void handlePacket(int connId, Packet packet) {
+    public synchronized void handlePacket(int connId, Packet packet) {
         super.handlePacket(connId, packet);
         try {
             switch (packet.command()) {
@@ -130,7 +135,11 @@ public final class ASGameManager extends AbstractGameManager {
         sendPendingPackets();
     }
 
-    private void sendPendingPackets() {
+    private synchronized void sendPendingPackets() {
+        if (game.takeTerrainChanged()) {
+            // a building was damaged or collapsed: everyone gets the map again (first, before the unit updates)
+            pendingPackets.add(0, new PendingPacket(Player.PLAYER_NONE, packetHelper.createBoardsPacket()));
+        }
         if (pendingPackets.isEmpty()) {
             return;
         }
@@ -148,12 +157,12 @@ public final class ASGameManager extends AbstractGameManager {
     }
 
     @Override
-    public void send(Packet packet) {
+    public synchronized void send(Packet packet) {
         pendingPackets.add(new PendingPacket(Player.PLAYER_NONE, packet));
     }
 
     @Override
-    public void send(int connId, Packet p) {
+    public synchronized void send(int connId, Packet p) {
         pendingPackets.add(new PendingPacket(connId, p));
     }
 
@@ -170,6 +179,16 @@ public final class ASGameManager extends AbstractGameManager {
         return new Packet(PacketCommand.SENDING_TURNS, new ArrayList<>(game.getTurnsList()));
     }
 
+    /**
+     * The battle's rules for the clients (optional rules such as "Units can enter buildings" change what the
+     * player's screen shows as possible moves and attacks).
+     */
+    private Packet rulesPacket() {
+        megamek.common.alphaStrike.play.ASRules copy = new megamek.common.alphaStrike.play.ASRules();
+        copy.copyFrom(game.getRules());
+        return new Packet(PacketCommand.SENDING_GAME_SETTINGS, copy);
+    }
+
     private Packet allReportsPacket() {
         Map<Integer, List<String>> copy = new HashMap<>();
         game.getAllReports().forEach((round, lines) -> copy.put(round, new ArrayList<>(lines)));
@@ -181,8 +200,9 @@ public final class ASGameManager extends AbstractGameManager {
     }
 
     @Override
-    public void sendCurrentInfo(int connId) {
+    public synchronized void sendCurrentInfo(int connId) {
         send(connId, packetHelper.createGameSettingsPacket());
+        send(connId, rulesPacket());
         Player player = game.getPlayer(connId);
         if (player != null) {
             send(connId, packetHelper.createCurrentRoundNumberPacket());
@@ -219,6 +239,13 @@ public final class ASGameManager extends AbstractGameManager {
                 incrementAndSendGameRound();
                 deployAll();                          // (only units that have no position yet)
                 engine.startTurn();
+                List<String> envLines = new ArrayList<>();
+                engine.environmentTurn(envLines);     // earthquake, wind [pp. 62-63]
+                pendingReports.addAll(envLines);
+                if (!envLines.isEmpty()) {
+                    send(new Packet(PacketCommand.SENDING_REPORTS, new ArrayList<>(envLines), -1)); // live log
+                }
+                send(rulesPacket());                  // (the conditions can change from turn to turn)
                 List<Integer> sides = game.sides();
                 if (sides.size() >= 2) {
                     List<String> lines = new ArrayList<>();
@@ -400,7 +427,8 @@ public final class ASGameManager extends AbstractGameManager {
                   (order.mode() == ASUnit.STAND) ? ASMessages.getString("ASGameManager.recordStand", unit.name, where)
                   : ASMessages.getString("ASGameManager.recordMove", unit.name, ASUnit.modeName(order.mode()), where));
             String from = hexName(unit.position);
-            List<String> flight = engine.applyMove(unit, dest, order.mode(), order.facing(), order.air());
+            List<String> flight = engine.applyMove(unit, dest, order.mode(), order.facing(), order.air(),
+                  order.targetId(), order.hullDown());
             if ((order.mode() != ASUnit.STAND) && (order.mode() != ASUnit.IMMOBILE)) {
                 String verb = switch (order.mode()) {
                     case ASUnit.JUMP -> ASMessages.getString("ASGameManager.jumps");
@@ -417,6 +445,9 @@ public final class ASGameManager extends AbstractGameManager {
                 send(new Packet(PacketCommand.SENDING_REPORTS, new ArrayList<>(flight), -1));
             }
             send(unitPacket(unit));
+            for (ASUnit rider : engine.passengers(unit)) {
+                send(unitPacket(rider));                   // the riders moved along with it
+            }
         } else if (!order.isMove() && game.getPhase().isFiring()) {
             ASUnit chosen = game.getUnit(order.targetId());
             recordDecision(connId, unit, 1, new int[] { unit.getId(), order.targetId(), order.physical() ? 1 : 0,
@@ -424,11 +455,25 @@ public final class ASGameManager extends AbstractGameManager {
                   : ASMessages.getString(order.physical() ? "ASGameManager.recordPhysical"
                   : "ASGameManager.recordAttack", unit.name, chosen.name)
                   + ((order.overheat() > 0) ? " OV" + order.overheat() : ""));
+            unit.stealthSwitch = order.stealthSwitch() && unit.canSwitchStealth();   // (in the End Phase) [p. 79]
+            unit.lightSwitch = ((order.ammoUse() & ASOrder.LIGHT_SWITCH) != 0) && unit.searchlight;   // [p. 62]
+            if (order.boobyTrap() && unit.hasKind(ASUnit.K_BT)) {
+                List<String> lines = engine.boobyTrap(unit);    // instead of any attack [p. 84]
+                pendingReports.addAll(lines);
+                send(new Packet(PacketCommand.SENDING_REPORTS, new ArrayList<>(lines), -1));
+                send(unitsPacket());
+                changeToNextTurn(connId);
+                return;
+            }
             List<String> lines = engine.applyAttack(unit, order.targetId(), order.physical(), order.overheat(),
-                  order.rearTargetId());
+                  order.rearTargetId(), order.artTarget(), order.holdEmp(), order.ammoUse() & ~ASOrder.LIGHT_SWITCH,
+                  order.tagTarget());
             pendingReports.addAll(lines);
             send(new Packet(PacketCommand.SENDING_REPORTS, new ArrayList<>(lines), -1)); // live combat log
             send(unitPacket(unit));
+            if ((order.artTarget() != ASEngine.ART_NONE) && (unit.artPackedNow() != 0)) {
+                send(unitsPacket());                    // artillery: anyone in the area may have been hit
+            }
             ASUnit target = game.getUnit(order.targetId());
             if (target != null) {
                 send(unitPacket(target));
@@ -649,6 +694,7 @@ public final class ASGameManager extends AbstractGameManager {
         for (Player p : game.getPlayersList()) {
             p.setDone(false);
         }
+        send(rulesPacket());
         send(allReportsPacket());
         send(unitsPacket());
         send(packetHelper.createCurrentRoundNumberPacket());
@@ -690,6 +736,14 @@ public final class ASGameManager extends AbstractGameManager {
     private void carryOn() {
         sendServerChat(ASMessages.getString("ASGameManager.loaded", game.getCurrentRound(),
               game.getPhase().toString()));
+        // everyone gets the map, the rules and the units again: the player who reconnected first can lose them
+        // while the others connect
+        send(rulesPacket());
+        send(packetHelper.createCurrentRoundNumberPacket());
+        send(packetHelper.createBoardsPacket());
+        send(allReportsPacket());
+        send(unitsPacket());
+        send(packetHelper.createPhaseChangePacket());
         if (game.getPhase().usesTurns() && (game.getTurn() != null)) {
             send(turnsPacket());
             send(packetHelper.createTurnIndexPacket(Player.PLAYER_NONE));

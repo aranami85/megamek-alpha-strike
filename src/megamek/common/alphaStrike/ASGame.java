@@ -79,6 +79,10 @@ public class ASGame extends AbstractGame {
     private final Map<Integer, List<String>> reports = new HashMap<>();   // round -> report lines (HTML)
     private int initiativeWinner = -1;                                   // side (team) that won initiative
     private transient ASBoard asBoard;
+    /** Set when a building was damaged or collapsed: the server sends the map again (see takeTerrainChanged). */
+    private transient boolean terrainChanged;
+    /** The MegaMek board the cached Alpha Strike map was read from. */
+    private transient megamek.common.board.Board asBoardSource;
 
     /** Creates an empty Alpha Strike game (units, board and players are added afterwards). */
     public ASGame() {
@@ -92,13 +96,31 @@ public class ASGame extends AbstractGame {
     }
 
     /** The rules' view of the map (rebuilt when the board changes). */
+    private transient boolean asBoardSpecial;
+
     public ASBoard asBoard() {
-        if ((asBoard == null) || (asBoard.width != getBoard().getWidth())
-              || (asBoard.height != getBoard().getHeight())) {
-            asBoard = new ASBoard(getBoard());
+        if ((asBoard == null) || (asBoardSource != getBoard()) || (asBoard.width != getBoard().getWidth())
+              || (asBoard.height != getBoard().getHeight()) || (asBoardSpecial != rules.specialTerrain)) {
+            // (also when a new map arrived - buildings damaged... - or the special terrain rule changed)
+            asBoard = new ASBoard(getBoard(), rules.specialTerrain);
+            asBoardSource = getBoard();
+            asBoardSpecial = rules.specialTerrain;
         }
         asBoard.infantryBuildings = rules.infantryBuildings;
         return asBoard;
+    }
+
+    /** The map changed during play (a building was damaged or collapsed): work out the Alpha Strike map again. */
+    public void terrainChanged() {
+        asBoard = null;
+        terrainChanged = true;
+    }
+
+    /** True once after the map changed (for the server: send it to everyone). */
+    public boolean takeTerrainChanged() {
+        boolean changed = terrainChanged;
+        terrainChanged = false;
+        return changed;
     }
 
     @Override

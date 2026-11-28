@@ -97,7 +97,8 @@ public class ASAIBot extends ASScriptedBot {
                   && engine.aiMoves(unit).stream().anyMatch(m -> (m.dest() == dest) && (m.mode() == mode));
             if (legal) {
                 ASBoard b = game.asBoard();
-                moveUnit(unit.getId(), dest % b.width, dest / b.width, mode, facing);
+                moveUnit(unit.getId(), dest % b.width, dest / b.width, mode, facing, -1,
+                      engine.pickSpecial(unit, dest, mode, facing));
                 aiDecisions++;
                 return;
             }

@@ -56,14 +56,15 @@ import javax.swing.table.AbstractTableModel;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.TableColumn;
 
-import megamek.MegaMek;
+import megamek.SuiteOptions;
 import megamek.client.bot.BotClient;
 import megamek.client.ui.Messages;
 import megamek.client.ui.clientGUI.GUIPreferences;
 import megamek.client.ui.util.UIUtil;
-import megamek.common.board.Board;
-import megamek.common.interfaces.IStartingPositions;
 import megamek.common.Player;
+import megamek.common.board.Board;
+import megamek.common.game.Game;
+import megamek.common.interfaces.IStartingPositions;
 import megamek.common.options.OptionsConstants;
 
 class PlayerTable extends JTable {
@@ -73,7 +74,8 @@ class PlayerTable extends JTable {
     PlayerTableModel model;
     ChatLounge lobby;
 
-    public PlayerTable(PlayerTableModel pm, ChatLounge cl) {
+    public PlayerTable(PlayerTableModel pm,
+                       ChatLounge cl) {
         super(pm);
         model = pm;
         lobby = cl;
@@ -129,9 +131,12 @@ class PlayerTable extends JTable {
             String msgNoInitiativeModifier = Messages.getString("ChatLounge.NoInitiativeModifier");
             result.append(msgNoInitiativeModifier);
         }
-        if (lobby.game().getOptions().booleanOption(OptionsConstants.ADVANCED_MINEFIELDS)) {
+        if (Game.rulesManager.getRulesGame()
+                             .allowMinefields(lobby.game()
+                                                   .getOptions()
+                                                   .booleanOption(OptionsConstants.ADVANCED_MINEFIELDS))) {
             int mines = player.getNbrMFConventional() + player.getNbrMFActive()
-                  + player.getNbrMFInferno() + player.getNbrMFVibra();
+                        + player.getNbrMFInferno() + player.getNbrMFVibra();
             String msgTotalMinefields = Messages.getString("ChatLounge.TotalMinefields");
             result.append("<BR>").append(msgTotalMinefields).append(": ").append(mines);
         }
@@ -175,7 +180,8 @@ class PlayerTable extends JTable {
         }
 
         @Override
-        public Object getValueAt(int row, int col) {
+        public Object getValueAt(int row,
+                                 int col) {
             return getPlayerAt(row);
         }
 
@@ -197,8 +203,12 @@ class PlayerTable extends JTable {
         }
 
         @Override
-        public Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected,
-              boolean hasFocus, int row, int column) {
+        public Component getTableCellRendererComponent(JTable table,
+                                                       Object value,
+                                                       boolean isSelected,
+                                                       boolean hasFocus,
+                                                       int row,
+                                                       int column) {
 
             Player player = (Player) value;
             super.getTableCellRendererComponent(table, getPlayerDescription(player), isSelected, hasFocus, row, column);
@@ -212,7 +222,7 @@ class PlayerTable extends JTable {
             StringBuilder result = new StringBuilder("<HTML><NOBR>");
             // First Line - Player Name
             if ((lobby.client() instanceof BotClient) && player.equals(lobby.localPlayer())
-                  || lobby.client().getBots().containsKey(player.getName())) {
+                || lobby.client().getBots().containsKey(player.getName())) {
                 result.append(UIUtil.BOT_MARKER);
             }
             result.append(player.getName());
@@ -223,9 +233,9 @@ class PlayerTable extends JTable {
 
             // Second Line - Team
             boolean isEnemy = lobby.localPlayer().isEnemyOf(player);
-            Color color = isEnemy ? GUIPreferences.getInstance().getWarningColor() : uiGreen();
+            Color color = isEnemy ? GUIPreferences.getInstance().getWarningColorForTheme() : uiGreen();
             result.append("<FONT").append(UIUtil.colorString(color)).append(">");
-            result.append(Player.TEAM_NAMES[player.getTeam()]);
+            result.append(player.getTeamName());
             result.append("</FONT>");
 
             // Deployment Position
@@ -235,16 +245,16 @@ class PlayerTable extends JTable {
 
             final var gOpts = lobby.game().getOptions();
             if (gOpts.booleanOption(OptionsConstants.BASE_SET_PLAYER_DEPLOYMENT_TO_PLAYER_0)
-                  && !player.isBot()
-                  && player.getId() != 0) {
+                && !player.isBot()
+                && player.getId() != 0) {
                 result.append(msg_start).append(": ").append(Messages.getString("ChatLounge.Player0"));
             } else if ((!lobby.client().getLocalPlayer().isGameMaster()
-                  && (isEnemy)
-                  && (gOpts.booleanOption(OptionsConstants.BASE_BLIND_DROP)
-                  || gOpts.booleanOption(OptionsConstants.BASE_REAL_BLIND_DROP)))) {
+                        && (isEnemy)
+                        && (gOpts.booleanOption(OptionsConstants.BASE_BLIND_DROP)
+                            || gOpts.booleanOption(OptionsConstants.BASE_REAL_BLIND_DROP)))) {
                 result.append(msg_start).append(": ").append(Messages.getString("ChatLounge.Blind"));
             } else if ((player.getStartingPos() >= 0)
-                  && (player.getStartingPos() <= IStartingPositions.START_LOCATION_NAMES.length)) {
+                       && (player.getStartingPos() <= IStartingPositions.START_LOCATION_NAMES.length)) {
                 result.append(msg_start)
                       .append(": ")
                       .append(IStartingPositions.START_LOCATION_NAMES[player.getStartingPos()]);
@@ -268,7 +278,7 @@ class PlayerTable extends JTable {
                 }
                 int so = player.getStartOffset();
                 int sw = player.getStartWidth();
-                if ((so != 0) || (sw != 3)) {
+                if ((so != 0) || !(sw == 3 || (sw == 1 && Game.rulesManager.getRulesGame().isWalkOnDeployment()))) {
                     result.append(", ").append(so);
                     result.append(", ").append(sw);
                 }
@@ -287,7 +297,7 @@ class PlayerTable extends JTable {
 
             // Player BV
             result.append(UIUtil.DOT_SPACER);
-            NumberFormat formatter = NumberFormat.getIntegerInstance(MegaMek.getMMOptions().getLocale());
+            NumberFormat formatter = NumberFormat.getIntegerInstance(SuiteOptions.getNumberFormatLocale());
             if (ASLobbySupport.isActive()) {
                 int pv = ASLobbySupport.pv(lobby.game().getPlayerEntities(player, false));
                 result.append("PV: ").append((pv != 0) ? formatter.format(pv) : "--");

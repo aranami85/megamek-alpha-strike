@@ -88,6 +88,26 @@ public class ASRules implements Serializable {
      * damage [p. 73]. Off = buildings are solid terrain for every unit.
      */
     public boolean infantryBuildings = false;
+    /**
+     * Optional special abilities [pp. 82-91] switched OFF (the names are "no..." so that saves from before 0.8.5,
+     * which don't have them, keep everything on): artillery and TAG / LTAG, Narc / iNarc, the C3 emergency master,
+     * special armor (ablative, ballistic-reinforced, impact-resistant, reactive, reflective, re-engineered lasers),
+     * coolant (radical heat sinks, RISC emergency coolant) and HarJel II / III.
+     */
+    public boolean noArtillery, noNarc, noC3Emergency, noSpecialArmor, noCoolant, noTasers;
+    /** Optional rule: alternate munitions [p. 143] (each unit's ammo is picked in the lobby, see ASAmmo). */
+    public boolean altAmmo;
+    /** The environmental conditions [pp. 58-63] (from MegaMek's Planetary Conditions; standard by default). */
+    public ASEnvironment env = new ASEnvironment();
+    /** (0.9.0.0 only; the wind is now set in the Battlefield tab.) */
+    public boolean randomWind;
+    /**
+     * Optional rule: special terrain [pp. 56-60] (mud, swamp, deep snow, ice, magma, jungle...). Off (tournament
+     * play): only the basic terrain - those hexes count as rough.
+     */
+    public boolean specialTerrain;
+    /** Optional rule: fire and smoke [pp. 166-167]. */
+    public boolean smokeFire;
 
     /** Optional rule key: Variable Damage - Multiple Damage Rolls. */
     public static final String OPT_MULTIPLE_DAMAGE = "multidamage";
@@ -95,9 +115,36 @@ public class ASRules implements Serializable {
     public static final String OPT_MULTIPLE_ROLLS = "multiroll";
     /** Optional rule key: units (infantry for now) can enter buildings. */
     public static final String OPT_INFANTRY_BUILDINGS = "buildings";
+    /** Optional rule key: alternate munitions. */
+    public static final String OPT_ALT_AMMO = "altammo";
+    /** Optional special abilities (on by default): artillery and TAG. */
+    public static final String OPT_ARTILLERY = "abart";
+    /** Optional special abilities: Narc / iNarc. */
+    public static final String OPT_NARC = "abnarc";
+    /** Optional special abilities: the C3 emergency master. */
+    public static final String OPT_C3EM = "abc3em";
+    /** Optional special abilities: special armor (ABA, BRA, IRA, RCA, RFA, REL). */
+    public static final String OPT_ARMOR = "abarmor";
+    /** Optional special abilities: coolant (RHS, ECS) and HarJel II / III. */
+    public static final String OPT_COOLANT = "abcool";
+    /** Optional special abilities: tasers (MTAS, BTAS), TSEMP and booby traps (BT). */
+    public static final String OPT_TASERS = "abemp";
+    /** Battlefield option: special terrain [pp. 56-60]. */
+    public static final String OPT_SPECIAL_TERRAIN = "terrain";
+    /** Battlefield option: smoke and fire [pp. 166-167]. */
+    public static final String OPT_SMOKE_FIRE = "smoke";
+    /** The battlefield options (AS Settings, Battlefield tab), all off unless switched on. */
+    public static final java.util.List<String> BATTLEFIELD = java.util.List.of(OPT_INFANTRY_BUILDINGS,
+          OPT_SPECIAL_TERRAIN, OPT_SMOKE_FIRE);
+    /** The optional special abilities, in the dialog's order (all on unless switched off). */
+    public static final java.util.List<String> ABILITIES = java.util.List.of(OPT_ARTILLERY, OPT_NARC, OPT_C3EM,
+          OPT_ARMOR, OPT_COOLANT, OPT_TASERS);
     /** The optional rules, in the order the AS Settings dialog lists them. */
     public static final java.util.List<String> OPTIONS = java.util.List.of(OPT_MULTIPLE_DAMAGE, OPT_MULTIPLE_ROLLS,
-          OPT_INFANTRY_BUILDINGS);
+          OPT_INFANTRY_BUILDINGS, OPT_ALT_AMMO, OPT_ARTILLERY, OPT_NARC, OPT_C3EM, OPT_ARMOR, OPT_COOLANT, OPT_TASERS,
+          OPT_SPECIAL_TERRAIN, OPT_SMOKE_FIRE);
+    /** The settings a new lobby starts with: the optional special abilities on, the optional rules off. */
+    public static final java.util.Set<String> DEFAULT_OPTIONS = java.util.Set.copyOf(ABILITIES);
     /** Optional rules of which only one can be on at a time (the dialog shows them as one choice). */
     public static final java.util.List<java.util.List<String>> EXCLUSIVE = java.util.List.of(
           java.util.List.of(OPT_MULTIPLE_DAMAGE, OPT_MULTIPLE_ROLLS));
@@ -111,10 +158,22 @@ public class ASRules implements Serializable {
         multipleAttackRolls = on.contains(OPT_MULTIPLE_ROLLS);
         multipleDamageRolls = on.contains(OPT_MULTIPLE_DAMAGE) && !multipleAttackRolls;   // (only one of the two)
         infantryBuildings = on.contains(OPT_INFANTRY_BUILDINGS);
+        altAmmo = on.contains(OPT_ALT_AMMO);
+        noArtillery = !on.contains(OPT_ARTILLERY);
+        noNarc = !on.contains(OPT_NARC);
+        noC3Emergency = !on.contains(OPT_C3EM);
+        noSpecialArmor = !on.contains(OPT_ARMOR);
+        noCoolant = !on.contains(OPT_COOLANT);
+        noTasers = !on.contains(OPT_TASERS);
+        specialTerrain = on.contains(OPT_SPECIAL_TERRAIN);
+        smokeFire = on.contains(OPT_SMOKE_FIRE);
     }
 
     /** A save from before 0.7.7 has no vehicle numbers yet: use the standard ones. */
     private Object readResolve() {
+        if (env == null) {
+            env = new ASEnvironment();               // (a save from before 0.9.0: standard conditions)
+        }
         if (vehicleMaxLevelChange == 0) {
             vehicleMaxLevelChange = 2;
             vehicleCostPerLevel = 2;
@@ -200,5 +259,16 @@ public class ASRules implements Serializable {
         multipleAttackRolls = from.multipleAttackRolls;
         multipleDamageRolls = from.multipleDamageRolls;
         infantryBuildings = from.infantryBuildings;
+        noArtillery = from.noArtillery;
+        noNarc = from.noNarc;
+        noC3Emergency = from.noC3Emergency;
+        noSpecialArmor = from.noSpecialArmor;
+        noCoolant = from.noCoolant;
+        noTasers = from.noTasers;
+        altAmmo = from.altAmmo;
+        randomWind = from.randomWind;
+        specialTerrain = from.specialTerrain;
+        smokeFire = from.smokeFire;
+        env = (from.env != null) ? from.env.copy() : new ASEnvironment();
     }
 }

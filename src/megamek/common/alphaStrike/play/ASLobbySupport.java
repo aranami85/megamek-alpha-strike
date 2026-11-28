@@ -60,7 +60,8 @@ public final class ASLobbySupport {
 
     private static volatile int settingsRounds = 15;
     private static volatile boolean settingsFrontLoaded = false;
-    private static volatile java.util.Set<String> settingsOptions = java.util.Set.of();
+    private static volatile java.util.Set<String> settingsOptions = ASRules.DEFAULT_OPTIONS;
+    private static volatile String settingsEnv = ASEnvironment.DEFAULT_SPEC;
 
     /**
      * The chat line that announces the settings (the tag and values first, then the same in words).
@@ -72,15 +73,27 @@ public final class ASLobbySupport {
      * @return the line
      */
     public static String settingsLine(int rounds, boolean frontLoaded, java.util.Collection<String> options) {
+        return settingsLine(rounds, frontLoaded, options, ASEnvironment.DEFAULT_SPEC);
+    }
+
+    /**
+     * The settings line with the battlefield conditions (the Battlefield tab: ASEnvironment spec).
+     *
+     * @param env the conditions (ASEnvironment.encodeSpec)
+     */
+    public static String settingsLine(int rounds, boolean frontLoaded, java.util.Collection<String> options,
+          String env) {
         String length = (rounds == 0) ? ASMessages.getString("ASLobbySupport.untilDestroyed")
               : ASMessages.getString("ASLobbySupport.rounds", rounds);
         String order = ASMessages.getString(frontLoaded ? "ASLobbySupport.frontLoaded" : "ASLobbySupport.backLoaded");
         List<String> on = ASRules.OPTIONS.stream().filter(options::contains).toList();
         String names = on.isEmpty() ? ASMessages.getString("ASLobbySupport.noOptions")
               : String.join(", ", on.stream().map(o -> ASMessages.getString("ASRules.option." + o)).toList());
+        String spec = ASEnvironment.encodeSpec(ASEnvironment.parseSpec(env));
         return SETTINGS_TAG + " rounds=" + rounds + " order=" + (frontLoaded ? "front" : "back") + " options="
-              + (on.isEmpty() ? "none" : String.join(",", on)) + " - "
-              + ASMessages.getString("ASLobbySupport.settingsWords", length, order, names);
+              + (on.isEmpty() ? "none" : String.join(",", on)) + " env=" + spec + " - "
+              + ASMessages.getString("ASLobbySupport.settingsWords", length, order, names)
+              + " " + ASMessages.getString("ASLobbySupport.conditionsWords", ASEnvironment.specWords(spec));
     }
 
     /**
@@ -89,13 +102,91 @@ public final class ASLobbySupport {
      * @param message the chat line
      */
     public static void readSettings(String message) {
+        settingsRounds = parseRounds(message, settingsRounds);
+        settingsFrontLoaded = parseFrontLoaded(message);
+        settingsOptions = parseOptions(message);
+        settingsEnv = parseEnv(message);
+        settingsListeners.forEach(Runnable::run);
+    }
+
+    /** The game length in a settings line (or the fallback if it has none). */
+    public static int parseRounds(String message, int fallback) {
         java.util.regex.Matcher r = java.util.regex.Pattern.compile("rounds=(\\d+)").matcher(message);
-        if (r.find()) {
-            settingsRounds = Integer.parseInt(r.group(1));
-        }
-        settingsFrontLoaded = message.contains("order=front");
+        return r.find() ? Integer.parseInt(r.group(1)) : fallback;
+    }
+
+    /** True if a settings line has the front loaded turn order. */
+    public static boolean parseFrontLoaded(String message) {
+        return message.contains("order=front");
+    }
+
+    /** The optional rules in a settings line. */
+    public static java.util.Set<String> parseOptions(String message) {
         java.util.regex.Matcher o = java.util.regex.Pattern.compile("options=([a-z0-9,]+)").matcher(message);
-        settingsOptions = o.find() ? java.util.Set.of(o.group(1).split(",")) : java.util.Set.of();
+        return o.find() ? java.util.Set.of(o.group(1).split(",")) : java.util.Set.of();
+    }
+
+    /** The battlefield conditions in a settings line (ASEnvironment spec; the default if it has none). */
+    public static String parseEnv(String message) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("env=([a-z0-9:,]+)").matcher(message);
+        return ASEnvironment.encodeSpec(ASEnvironment.parseSpec(m.find() ? m.group(1) : null));
+    }
+
+    /** The battlefield conditions last announced in the lobby (ASEnvironment spec). */
+    public static String settingsEnv() {
+        return settingsEnv;
+    }
+
+    /** The alternate munitions in an ammo line: entity id -> loadout. */
+    public static Map<Integer, Integer> parseAmmo(String message) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("ammo=(\\S+)").matcher(message);
+        return m.find() ? ASAmmo.decode(m.group(1)) : Map.of();
+    }
+
+    /**
+     * Key in a lobby save (MegaMek's .sav.gz made in an Alpha Strike lobby) under which the Alpha Strike settings
+     * and ammo are stored; a save that contains it is loaded back into an Alpha Strike lobby.
+     */
+    public static final String SAVE_KEY = "alphaStrikeLobby";
+
+    /** Server chat line with the lobby's alternate munitions: AMMO_TAG ammo=12=ac:1,srm:8;15=lrm:6 - ... */
+    public static final String AMMO_TAG = "[Alpha Strike ammo]";
+
+    private static volatile Map<Integer, Integer> lobbyAmmo = Map.of();
+    private static final List<Runnable> settingsListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /**
+     * The chat line that announces the alternate munitions of the lobby's units [p. 143].
+     *
+     * @param loadouts entity id -> loadout (ASAmmo)
+     *
+     * @return the line
+     */
+    public static String ammoLine(Map<Integer, Integer> loadouts) {
+        long units = loadouts.values().stream().filter(v -> v != 0).count();
+        return AMMO_TAG + " ammo=" + ASAmmo.encode(loadouts) + " - "
+              + ASMessages.getString("ASLobbySupport.ammoWords", units);
+    }
+
+    /**
+     * Remembers the alternate munitions from an announcement line (clients call this for every chat line that has
+     * the tag).
+     *
+     * @param message the chat line
+     */
+    public static void readAmmo(String message) {
+        lobbyAmmo = Map.copyOf(parseAmmo(message));
+        settingsListeners.forEach(Runnable::run);
+    }
+
+    /** The alternate munitions last announced in the lobby: entity id -> loadout (ASAmmo). */
+    public static Map<Integer, Integer> lobbyAmmo() {
+        return lobbyAmmo;
+    }
+
+    /** Runs whenever new settings or ammo are announced (on the chat thread; the lobby greys buttons with it). */
+    public static void addSettingsListener(Runnable listener) {
+        settingsListeners.add(listener);
     }
 
     /** The optional rules last announced in the lobby (ASRules.OPTIONS keys). */

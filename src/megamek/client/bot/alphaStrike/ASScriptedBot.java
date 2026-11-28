@@ -58,6 +58,13 @@ import megamek.logging.MMLogger;
  */
 public class ASScriptedBot extends ASClient {
 
+    /** The bots fire their artillery where the engine expects the most damage [p. 47]. */
+    @Override
+    protected int artChoice() {
+        return ASEngine.ART_AUTO;
+    }
+
+
     private static final MMLogger LOGGER = MMLogger.create(ASScriptedBot.class);
 
     private final double caution = 0.5;
@@ -188,7 +195,8 @@ public class ASScriptedBot extends ASClient {
         }
         int x = best.dest() % b.width;
         int y = best.dest() / b.width;
-        moveUnit(unit.getId(), x, y, best.mode(), bestFacing);
+        moveUnit(unit.getId(), x, y, best.mode(), bestFacing, -1, engine.pickSpecial(unit, best.dest(), best.mode(),
+              bestFacing));
     }
 
     /** Returns {facing, score} for moving unit to dest (as_bots.ScriptedBot.score_hex). */

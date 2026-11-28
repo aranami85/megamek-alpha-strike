@@ -68,6 +68,7 @@ public class ASSettingsCommand extends ServerCommand {
         int rounds = host.rounds();
         boolean front = host.frontLoaded();
         java.util.Set<String> options = host.options();
+        String env = host.envSpec();
         for (String arg : args) {
             String a = arg.trim().toLowerCase();
             try {
@@ -75,6 +76,9 @@ public class ASSettingsCommand extends ServerCommand {
                     rounds = Math.max(0, Math.min(999, Integer.parseInt(a.substring(7))));
                 } else if (a.startsWith("order=")) {
                     front = a.substring(6).startsWith("front");
+                } else if (a.startsWith("env=")) {
+                    env = megamek.common.alphaStrike.play.ASEnvironment.encodeSpec(
+                          megamek.common.alphaStrike.play.ASEnvironment.parseSpec(a.substring(4)));
                 } else if (a.startsWith("options=")) {
                     options = new java.util.HashSet<>(java.util.List.of(a.substring(8).split(",")));
                     options.retainAll(megamek.common.alphaStrike.play.ASRules.OPTIONS);
@@ -87,7 +91,7 @@ public class ASSettingsCommand extends ServerCommand {
                 return;
             }
         }
-        host.setSettings(rounds, front, options);
-        server.sendServerChat(ASLobbySupport.settingsLine(rounds, front, options));
+        host.setSettings(rounds, front, options, env);
+        server.sendServerChat(ASLobbySupport.settingsLine(rounds, front, options, env));
     }
 }

@@ -64,8 +64,26 @@ public class ASBoard {
     /** Rough proper (wheeled and naval units can't enter it), as opposed to rubble, swamp, sand... [p. 34]. */
     final boolean[] roughProper;
     final int[] building;
+    /** Special terrain [pp. 56-60]: S_* bits (deep snow, ice, jungle, magma, mud, swamp, quicksand...). */
+    final int[] special;
+    /** Depth of the water under ice (0 = none): units walk on the ice, and fall in when it breaks [p. 59]. */
+    final int[] iceDepth;
+    /** Fire and smoke [pp. 166-167]: burning hexes, smoke 0 / 1 light / 2 heavy; planted fields; paved / road. */
+    final boolean[] burning;
+    final int[] smoke;
+    final boolean[] fields;
+    final boolean[] paved;
+
+    public static final int S_DEEP_SNOW = 1, S_ICE = 2, S_JUNGLE = 4, S_CRUST = 8, S_MAGMA = 16, S_MUD = 32,
+          S_SWAMP = 64, S_QUICKSAND = 128, S_TUNDRA = 256, S_SAND = 512, S_ULTRA_ROUGH = 1024,
+          S_ULTRA_RUBBLE = 2048, S_HAZARD = 4096, S_INDUSTRIAL = 8192;
+    /** Terrain a unit can get stuck in (Bogging Down) [p. 60]. */
+    public static final int S_BOG = S_DEEP_SNOW | S_CRUST | S_MAGMA | S_MUD | S_SWAMP | S_QUICKSAND | S_TUNDRA
+          | S_SAND;
     /** Building type (MegaMek's BUILDING terrain level): 1 light, 2 medium, 3 heavy, 4 hardened; 0 = none. */
     final int[] buildingType;
+    /** The building's construction factor left, Alpha Strike scale (MegaMek's BLDG_CF / 10, rounded up) [p. 73]. */
+    final int[] buildingCf;
     /**
      * Optional rule "units can enter buildings" (AS Settings), set by the engine from the game's rules: infantry may
      * go into building hexes. Off = buildings are solid terrain for every unit.
@@ -81,6 +99,11 @@ public class ASBoard {
     public static final int STAND_MEK = 4;
     /** Vehicles are 1 level tall and stay on the surface (also on water: hover, naval) [p. 70]. */
     public static final int STAND_VEHICLE = 3;
+    /** A hull-down 'Mech: 1 level tall, on the floor [p. 38]. */
+    public static final int STAND_MEK_LOW = 2;
+    /** Superheavy 'Mechs are 3 levels tall, on the floor; large support vehicles 2 levels, on the surface [p. 71]. */
+    public static final int STAND_SUPERHEAVY = 6;
+    public static final int STAND_LARGE_VEHICLE = 5;
     /** A unit in the air (VTOL, WiGE): STAND_AIR + the level of its bottom; 1 level tall [p. 71]. */
     public static final int STAND_AIR = 1000;
 
@@ -100,7 +123,7 @@ public class ASBoard {
     }
 
     /** Height of a unit in levels for line of sight. */
-    private static int tall(int stand) {
+    public static int tall(int stand) {
         return air(stand) ? 1 : (stand / 2);
     }
 
@@ -111,6 +134,16 @@ public class ASBoard {
 
     /** The board as Alpha Strike sees it (levels, woods, water, rough, buildings), read from a MegaMek board. */
     public ASBoard(Board board) {
+        this(board, true);
+    }
+
+    /**
+     * The board as Alpha Strike sees it.
+     *
+     * @param specialTerrain false = the optional special terrain rules are off: mud, swamp, snow, ice, sand,
+     *                       tundra, magma... count as rough terrain (and ice-covered water as water), jungle as woods
+     */
+    public ASBoard(Board board, boolean specialTerrain) {
         width = board.getWidth();
         height = board.getHeight();
         n = width * height;
@@ -120,7 +153,14 @@ public class ASBoard {
         rough = new boolean[n];
         roughProper = new boolean[n];
         building = new int[n];
+        special = new int[n];
+        iceDepth = new int[n];
+        burning = new boolean[n];
+        smoke = new int[n];
+        fields = new boolean[n];
+        paved = new boolean[n];
         buildingType = new int[n];
+        buildingCf = new int[n];
         cubeQ = new int[n];
         cubeR = new int[n];
         for (int i = 0; i < n; i++) {
@@ -136,15 +176,52 @@ public class ASBoard {
             int w = Math.max(hex.terrainLevel(Terrains.WOODS), hex.terrainLevel(Terrains.JUNGLE));
             woods[i] = Math.max(0, Math.min(w, 3));
             water[i] = Math.max(0, hex.terrainLevel(Terrains.WATER));
-            rough[i] = hex.containsTerrain(Terrains.ROUGH) || hex.containsTerrain(Terrains.RUBBLE)
-                  || hex.containsTerrain(Terrains.SWAMP) || hex.containsTerrain(Terrains.MUD)
-                  || hex.containsTerrain(Terrains.SAND) || hex.containsTerrain(Terrains.TUNDRA)
-                  || hex.containsTerrain(Terrains.SNOW) || hex.containsTerrain(Terrains.ICE)
+            if (hex.containsTerrain(Terrains.BRIDGE)) {
+                water[i] = 0;                   // a bridge: ground units cross the water on it
+            }
+            // special terrain [pp. 56-60]
+            int sp = 0;
+            sp |= (hex.terrainLevel(Terrains.SNOW) >= 2) ? S_DEEP_SNOW : 0;        // (thin snow: no effect in AS)
+            sp |= (hex.containsTerrain(Terrains.ICE) || hex.containsTerrain(Terrains.BLACK_ICE)) ? S_ICE : 0;
+            sp |= hex.containsTerrain(Terrains.JUNGLE) ? S_JUNGLE : 0;
+            int magma = hex.terrainLevel(Terrains.MAGMA);
+            sp |= (magma == 1) ? S_CRUST : ((magma >= 2) ? S_MAGMA : 0);
+            sp |= hex.containsTerrain(Terrains.MUD) ? S_MUD : 0;
+            int swamp = hex.terrainLevel(Terrains.SWAMP);
+            sp |= (swamp == 1) ? S_SWAMP : ((swamp >= 2) ? S_QUICKSAND : 0);
+            sp |= hex.containsTerrain(Terrains.TUNDRA) ? S_TUNDRA : 0;
+            sp |= hex.containsTerrain(Terrains.SAND) ? S_SAND : 0;
+            sp |= (hex.terrainLevel(Terrains.ROUGH) >= 2) ? S_ULTRA_ROUGH : 0;
+            sp |= (hex.terrainLevel(Terrains.RUBBLE) >= 6) ? S_ULTRA_RUBBLE : 0;
+            sp |= hex.containsTerrain(Terrains.HAZARDOUS_LIQUID) ? S_HAZARD : 0;
+            sp |= hex.containsTerrain(Terrains.INDUSTRIAL) ? S_INDUSTRIAL : 0;
+            if (!specialTerrain) {
+                boolean roughish = ((sp & ~(S_JUNGLE | S_INDUSTRIAL)) != 0) || hex.containsTerrain(Terrains.SNOW);
+                sp = 0;                         // (special terrain off: rough-type hexes, as before 0.9.1)
+                rough[i] = roughish;
+            }
+            special[i] = sp;
+            burning[i] = hex.containsTerrain(Terrains.FIRE);
+            int sm = hex.terrainLevel(Terrains.SMOKE);
+            smoke[i] = ((sm == 1) || (sm == 3)) ? 1 : (((sm == 2) || (sm == 4)) ? 2 : 0);
+            fields[i] = specialTerrain && hex.containsTerrain(Terrains.FIELDS);
+            paved[i] = hex.containsTerrain(Terrains.PAVEMENT) || hex.containsTerrain(Terrains.ROAD);
+            if (((sp & S_ICE) != 0) && (water[i] > 0)) {
+                iceDepth[i] = water[i];         // ice: the water's surface counts as clear ground [p. 59]
+                water[i] = 0;
+            }
+            if (((sp & S_HAZARD) != 0) && (water[i] == 0) && (hex.terrainLevel(Terrains.HAZARDOUS_LIQUID) > 1)) {
+                water[i] = 1;                   // (a hazardous pool without water terrain: as water, depth 1)
+            }
+            // rough and rubble +1" per inch; ultra rough / rubble have their own costs; rapids as rough
+            rough[i] = rough[i] || (hex.containsTerrain(Terrains.ROUGH) && ((sp & S_ULTRA_ROUGH) == 0))
+                  || (hex.containsTerrain(Terrains.RUBBLE) && ((sp & S_ULTRA_RUBBLE) == 0))
                   || hex.containsTerrain(Terrains.RAPIDS);
             roughProper[i] = hex.containsTerrain(Terrains.ROUGH);
             if (hex.containsTerrain(Terrains.BUILDING)) {
                 building[i] = Math.max(1, hex.terrainLevel(Terrains.BLDG_ELEV));
                 buildingType[i] = Math.max(1, Math.min(4, hex.terrainLevel(Terrains.BUILDING)));
+                buildingCf[i] = asCf(hex.terrainLevel(Terrains.BLDG_CF), buildingType[i]);
             }
         }
         losCache = new byte[n * n];
@@ -155,11 +232,63 @@ public class ASBoard {
 
     /**
      * The hex as the simulator stores it: {elevation, woods, water depth, rough (0 no, 1 rubble / swamp / sand...,
-     * 2 rough proper), building height + 100 x building type}.
+     * 2 rough proper), building height + 100 x building type + 1000 x construction factor}.
      */
     public int[] hexRecord(int i) {
-        return new int[] { elev[i], woods[i], water[i], roughProper[i] ? 2 : (rough[i] ? 1 : 0),
-                           building[i] + (100 * buildingType[i]) };
+        boolean extra = rough[i] || ((special[i] & (S_DEEP_SNOW | S_ICE | S_MUD | S_SWAMP | S_QUICKSAND | S_SAND
+              | S_ULTRA_ROUGH | S_ULTRA_RUBBLE | S_MAGMA)) != 0);
+        return new int[] { elev[i], woods[i], water[i], roughProper[i] ? 2 : (extra ? 1 : 0),
+                           building[i] + (100 * buildingType[i]) + (1000 * buildingCf[i]) };
+    }
+
+    /**
+     * A building's construction factor on the Alpha Strike scale from MegaMek's (Total Warfare) one: a tenth, rounded
+     * up; without one, the Alpha Strike default for the type (light 2, medium 3, heavy 4, hardened 16) [p. 73].
+     */
+    public static int asCf(int megamekCf, int type) {
+        if (megamekCf > 0) {
+            return (megamekCf + 9) / 10;
+        }
+        return switch (type) {
+            case 1 -> 2;
+            case 2 -> 3;
+            case 3 -> 4;
+            default -> 16;
+        };
+    }
+
+    /** The construction factor left in a building hex (Alpha Strike scale; 0 = no building). */
+    public int buildingCf(int i) {
+        return (building[i] == 0) ? 0 : buildingCf[i];
+    }
+
+    /** Building type 1 light, 2 medium, 3 heavy, 4 hardened (0 = none). */
+    public int buildingType(int i) {
+        return (building[i] == 0) ? 0 : buildingType[i];
+    }
+
+    /** Height of the building in levels (0 = none). */
+    public int buildingHeight(int i) {
+        return building[i];
+    }
+
+    /**
+     * Damage the building takes instead of a unit inside it (Alpha Strike Buildings Table, p. 73): infantry 1 / 2 / 3
+     * / 4, other units 0 / 1 / 2 / 3 for light / medium / heavy / hardened.
+     */
+    public int absorption(int i, boolean infantry) {
+        if (building[i] == 0) {
+            return 0;
+        }
+        return infantry ? Math.max(1, buildingType[i]) : Math.max(0, buildingType[i] - 1);
+    }
+
+    /** Extra hexes of Move to go into this building hex: infantry 0, ProtoMechs 1, others 1-4 by type [p. 72]. */
+    public int buildingCost(int i, int kind) {
+        if ((building[i] == 0) || ((kind & ASUnit.K_INF) != 0)) {
+            return 0;
+        }
+        return ((kind & ASUnit.K_PROTO) != 0) ? 1 : buildingType[i];
     }
 
     /** True if there is a building in this hex. */
@@ -256,8 +385,14 @@ public class ASBoard {
     public boolean canStand(int i, int motive, int kind) {
         boolean small = (kind & (ASUnit.K_INF | ASUnit.K_PROTO)) != 0;
         if (building[i] != 0) {
-            // only infantry on foot, and only with the "units can enter buildings" rule [p. 72]
-            return infantryBuildings && ((kind & ASUnit.K_INF) != 0) && (motive == ASUnit.MOT_LEGS);
+            // only with the "units can enter buildings" rule [p. 72]: ground units on legs, tracks, wheels or hover;
+            // not Large units (the building would collapse under them)
+            boolean ground = (motive == ASUnit.MOT_LEGS) || (motive == ASUnit.MOT_TRACKED)
+                  || (motive == ASUnit.MOT_WHEELED) || (motive == ASUnit.MOT_HOVER);
+            return infantryBuildings && ground && ((kind & ASUnit.K_LG) == 0);
+        }
+        if (!specialAllows(i, motive, kind)) {
+            return false;
         }
         int depth = water[i];
         if (small && (motive == ASUnit.MOT_LEGS)) {
@@ -404,6 +539,38 @@ public class ASBoard {
         return (len == out.length) ? out : java.util.Arrays.copyOf(out, len);
     }
 
+    /** Both nudged lines from a to b (worked out from the lower hex number, then turned to run from a). */
+    public int[][] lines(int a, int b) {
+        int lo = Math.min(a, b);
+        int hi = Math.max(a, b);
+        int[] l1 = line(lo, hi, 1.0);
+        int[] l2 = line(lo, hi, -1.0);
+        if (a != lo) {
+            reverse(l1);
+            reverse(l2);
+        }
+        return new int[][] { l1, l2 };
+    }
+
+    /**
+     * True if something standing in a hex between a and b (not a or b) blocks the line of sight like a hill would:
+     * topAt gives its top level in a hex (Integer.MIN_VALUE = nothing there). Used for Large units [p. 64]. When the
+     * line runs along a hexside the defender picks, so either line being blocked is enough.
+     */
+    public boolean blockedBy(int a, int b, int sa, int st, java.util.function.IntUnaryOperator topAt) {
+        int aTop = base(a, sa) + tall(sa);
+        int tTop = base(b, st) + tall(st);
+        for (int[] l : lines(a, b)) {
+            int nn = l.length - 1;
+            for (int k = 1; k < nn; k++) {
+                if ((l[k] >= 0) && intervenes(topAt.applyAsInt(l[k]), aTop, tTop, k == 1, k == (nn - 1))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /** The first of the two nudged lines from a to b (always worked out from the lower hex number). */
     public int[] firstLine(int a, int b) {
         int lo = Math.min(a, b);
@@ -443,7 +610,7 @@ public class ASBoard {
         }
         int nn = line.length - 1;
         int woodsCount = 0;
-        boolean woodsMod = (woods[b] > 0) && !air(st);
+        boolean woodsMod = cover(b) && !air(st);
         boolean partial = !onSurface(st) && (water[b] == 1);
         if (nn <= 1) {
             return new LOS(false, woodsMod, partial);
@@ -459,7 +626,7 @@ public class ASBoard {
             if (intervenes(solid, aTop, tTop, nextA, nextT)) {
                 return new LOS(true, false, false);
             }
-            if ((woods[i] != 0) && intervenes(elev[i] + 2, aTop, tTop, nextA, nextT)) {
+            if (cover(i) && intervenes(elev[i] + 2, aTop, tTop, nextA, nextT)) {
                 woodsCount++;
                 woodsMod = true;
                 if (woodsCount >= WOODS_BLOCK_AT) {
@@ -524,7 +691,7 @@ public class ASBoard {
                 return ASMessages.getString((building[i] > 0) ? "ASBoard.los.building" : "ASBoard.los.higherGround",
                       name(i));
             }
-            if ((woods[i] != 0) && intervenes(elev[i] + 2, aTop, tTop, nextA, nextT)) {
+            if (cover(i) && intervenes(elev[i] + 2, aTop, tTop, nextA, nextT)) {
                 woodsHexes.add(name(i));
                 if (woodsHexes.size() >= WOODS_BLOCK_AT) {
                     return ASMessages.getString("ASBoard.los.woods", WOODS_BLOCK_AT, String.join(", ", woodsHexes));
@@ -607,7 +774,7 @@ public class ASBoard {
             return smallCost(a, b, rules, kind);
         }
         if ((motive == ASUnit.MOT_LEGS) || !canStand(b, motive, kind)) {
-            return (motive == ASUnit.MOT_LEGS) ? enterCost(a, b, rules) : null;
+            return (motive == ASUnit.MOT_LEGS) ? enterCost(a, b, rules, kind) : null;
         }
         int change = Math.abs(elev[b] - elev[a]);             // (vehicles stay on the surface)
         if (change > rules.vehicleMaxLevelChange) {
@@ -615,10 +782,10 @@ public class ASBoard {
         }
         int cost = rules.costClear + change * rules.vehicleCostPerLevel;
         boolean onWater = water[b] > 0;
-        if (rough[b] && !onWater) {
-            cost += rules.costRough;
+        if (rough[b] && !onWater && ((kind & ASUnit.K_LG) == 0)) {
+            cost += rules.costRough;                          // (Large units: 1" less, p. 64)
         }
-        if ((woods[b] != 0) && ((kind & ASUnit.K_INF) == 0)) {
+        if ((woods[b] != 0) && ((kind & (ASUnit.K_INF | ASUnit.K_LG)) == 0)) {
             cost += rules.costWoods;                          // (tracked only: the others can't enter woods;
         }                                                     // infantry pay 1" less: +0 [p. 34])
         if (onWater && ((motive == ASUnit.MOT_TRACKED) || (motive == ASUnit.MOT_WHEELED))) {
@@ -627,7 +794,7 @@ public class ASBoard {
         if ((kind & ASUnit.K_NO_ORO) != 0) {
             cost += rules.costClear;                          // wheeled support vehicle without ORO: +1" per inch
         }
-        return cost;
+        return cost + buildingCost(b, kind) + specialCost(b, motive, kind);
     }
 
     /**
@@ -654,12 +821,21 @@ public class ASBoard {
         if (water[b] == 1) {
             cost += rules.costWater1;
         }
-        return cost;
+        return cost + buildingCost(b, kind) + specialCost(b, ASUnit.MOT_LEGS, kind);
     }
 
     /** Hexes of Move for a 'Mech to step from a into b (null = not allowed) [p. 34]. */
     public Integer enterCost(int a, int b, ASRules rules) {
-        if (!passable(b)) {
+        return enterCost(a, b, rules, 0);
+    }
+
+    /** As above; Large units (K_LG) pay nothing extra in woods and rough-type terrain (1" less, p. 64). */
+    private Integer enterCost(int a, int b, ASRules rules, int kind) {
+        boolean large = (kind & ASUnit.K_LG) != 0;
+        if (!passable(b) && !((building[b] != 0) && canStand(b, ASUnit.MOT_LEGS, kind))) {
+            return null;
+        }
+        if (!specialAllows(b, ASUnit.MOT_LEGS, kind)) {
             return null;
         }
         int change = Math.abs(floor(b) - floor(a));
@@ -667,16 +843,159 @@ public class ASBoard {
             return null;
         }
         int cost = rules.costClear + change * rules.costPerLevel;
-        if (rough[b]) {
+        if (rough[b] && !large) {
             cost += rules.costRough;
         }
-        if (woods[b] != 0) {
+        if ((woods[b] != 0) && !large) {
             cost += rules.costWoods;
         }
         if (water[b] == 1) {
             cost += rules.costWater1;
         }
-        return cost;
+        return cost + buildingCost(b, kind) + specialCost(b, ASUnit.MOT_LEGS, kind);
+    }
+
+    // --- special terrain [pp. 56-60] -------------------------------------------------------------
+
+    /** The special terrain bits (S_*) of a hex. */
+    public int special(int i) {
+        return special[i];
+    }
+
+    /** True if the hex has this special terrain (an S_* bit). */
+    public boolean hasSpecial(int i, int bits) {
+        return (special[i] & bits) != 0;
+    }
+
+    /** True if the hex is on fire [p. 166]. */
+    public boolean burning(int i) {
+        return burning[i];
+    }
+
+    /** Smoke in the hex: 0 none, 1 light, 2 heavy [p. 167]. */
+    public int smoke(int i) {
+        return smoke[i];
+    }
+
+    /** True for planted fields (with the special terrain rule) [p. 60]. */
+    public boolean fields(int i) {
+        return fields[i];
+    }
+
+    /** True for pavement or a road (doesn't burn) [p. 166]. */
+    public boolean paved(int i) {
+        return paved[i];
+    }
+
+    /** Woods level (1 light, 2 heavy, 3 ultra; jungle counts too), 0 = none. */
+    public int woodsLevel(int i) {
+        return woods[i];
+    }
+
+    /** True for rough or rubble (not ultra). */
+    public boolean rough(int i) {
+        return rough[i];
+    }
+
+    /** Water under the ice of this hex (0 = no ice over water). */
+    public int iceDepth(int i) {
+        return iceDepth[i];
+    }
+
+    /** True if a hex blocks sight like woods: woods, jungle or heavy industrial terrain [p. 58]. */
+    private boolean cover(int i) {
+        return (woods[i] != 0) || ((special[i] & S_INDUSTRIAL) != 0);
+    }
+
+    /** True for a 'Mech (or a QuadVee as a 'Mech): legs, not infantry or a ProtoMech. */
+    private static boolean mek(int motive, int kind) {
+        return (motive == ASUnit.MOT_LEGS) && ((kind & (ASUnit.K_INF | ASUnit.K_PROTO | ASUnit.K_VEHICLE)) == 0);
+    }
+
+    /**
+     * Additional Terrain Movement Cost Table, prohibited units [p. 59]: deep snow - wheeled; ice - naval; jungle -
+     * vehicles; magma crust - infantry, naval, rail, wheeled; liquid magma - all but 'Mechs; ultra rough - naval,
+     * rail, wheeled; the others - naval and rail. VTOLs (in the air) ignore it.
+     */
+    private boolean specialAllows(int i, int motive, int kind) {
+        int sp = special[i];
+        if ((sp == 0) || (motive == ASUnit.MOT_VTOL)) {
+            return true;
+        }
+        boolean infantry = (kind & ASUnit.K_INF) != 0;
+        boolean vehicle = (kind & ASUnit.K_VEHICLE) != 0;
+        boolean wheeled = motive == ASUnit.MOT_WHEELED;
+        boolean naval = (motive == ASUnit.MOT_NAVAL) || (motive == ASUnit.MOT_SUB);
+        boolean rail = motive == ASUnit.MOT_RAIL;
+        if ((naval || rail) && ((sp & ~S_ICE) != 0) && ((sp & S_HAZARD) == 0)) {
+            return false;
+        }
+        if (naval && ((sp & S_ICE) != 0)) {
+            return false;
+        }
+        if (((sp & S_DEEP_SNOW) != 0) && wheeled) {
+            return false;
+        }
+        if (((sp & S_JUNGLE) != 0) && vehicle) {
+            return false;
+        }
+        if (((sp & S_CRUST) != 0) && (infantry || wheeled)) {
+            return false;
+        }
+        if (((sp & S_MAGMA) != 0) && !mek(motive, kind)) {
+            return false;
+        }
+        return ((sp & S_ULTRA_ROUGH) == 0) || !wheeled;
+    }
+
+    /**
+     * Extra hexes of Move to enter special terrain [p. 59] (each +1" per inch = +1 a hex): deep snow, ice (not hover
+     * or WiGE), mud, liquid magma +1; jungle, ultra rough / rubble +2 (Large 'Mechs 1 less); swamp +1 for 'Mechs
+     * and ProtoMechs, +2 for the others; sand +1 for infantry and wheeled units without DUN; heavy industrial +1 for
+     * 'Mechs; tundra and magma crust +0.
+     */
+    public int specialCost(int i, int motive, int kind) {
+        int sp = special[i];
+        if ((sp == 0) || (motive == ASUnit.MOT_VTOL)) {
+            return 0;
+        }
+        boolean infantry = (kind & ASUnit.K_INF) != 0;
+        boolean proto = (kind & ASUnit.K_PROTO) != 0;
+        boolean mek = mek(motive, kind);
+        boolean floats = (motive == ASUnit.MOT_HOVER) || (motive == ASUnit.MOT_WIGE);
+        boolean large = mek && ((kind & ASUnit.K_LG) != 0);
+        int extra = 0;
+        extra += ((sp & S_DEEP_SNOW) != 0) ? 1 : 0;
+        extra += (((sp & S_ICE) != 0) && !floats) ? 1 : 0;
+        extra += ((sp & S_MUD) != 0) ? 1 : 0;
+        extra += ((sp & S_MAGMA) != 0) ? 1 : 0;
+        extra += ((sp & S_JUNGLE) != 0) ? 2 - ((woods[i] != 0) ? 1 : 0) : 0;   // (woods +1 already paid)
+        extra += ((sp & (S_ULTRA_ROUGH | S_ULTRA_RUBBLE)) != 0) ? (large ? 1 : 2) : 0;
+        extra += ((sp & (S_SWAMP | S_QUICKSAND)) != 0) ? ((mek || proto) ? 1 : 2) : 0;
+        extra += (((sp & S_SAND) != 0) && (infantry || ((motive == ASUnit.MOT_WHEELED)
+              && ((kind & ASUnit.K_DUN) == 0)))) ? 1 : 0;
+        extra += (((sp & S_INDUSTRIAL) != 0) && mek) ? 1 : 0;
+        return extra;
+    }
+
+    /**
+     * True if this unit could get stuck in the hex (Bogging Down) [p. 60]: mud, swamp / quicksand, tundra, deep snow,
+     * magma (wheeled without DUN in sand); never hover or WiGE units (or VTOLs in the air).
+     */
+    public boolean canBogDown(int i, int motive, int kind) {
+        int sp = special[i] & S_BOG;
+        if ((sp == 0) || (motive == ASUnit.MOT_HOVER) || (motive == ASUnit.MOT_WIGE) || (motive == ASUnit.MOT_VTOL)) {
+            return false;
+        }
+        if (sp == S_SAND) {
+            return (motive == ASUnit.MOT_WHEELED) && ((kind & ASUnit.K_DUN) == 0);
+        }
+        return true;
+    }
+
+    /** Bog down target number modifier [p. 60]: +1 in tundra, magma crust, deep snow and mud. */
+    public int bogMod(int i) {
+        return ((special[i] & (S_TUNDRA | S_CRUST | S_DEEP_SNOW | S_MUD)) != 0) ? 1 : 0;
     }
 
     /** Height of the solid stuff (or woods) in a hex, for jumping over it. */

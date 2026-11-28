@@ -135,9 +135,10 @@ public final class ASSituation {
             o.put("side", side);
             ArrayNode spec = o.putArray("spec");
             for (int v : new int[] { u.skill, u.pv, u.size, u.baseMove, u.baseJump, u.baseTmm, u.fullArmor,
-                  u.fullStructure, u.ov, u.flags, u.ht[0], u.ht[1], u.ht[2], u.jmps, u.jmpw, u.ecmRange,
+                  u.fullStructure, u.ov, u.flags & ~u.offFlags, u.ht[0], u.ht[1], u.ht[2], u.jmps, u.jmpw, u.ecmRange,
                   (u.angelEcm ? 1 : 0) | (u.novaEcm ? 2 : 0), u.c3Type, u.c3Boosted ? 1 : 0, 0, u.c3Parent,
-                  u.c3Net, u.motive, u.kind, u.itCapacity, u.cargo }) {
+                  u.c3Net, u.motive, u.kind & ~u.offKinds, u.itCapacity, u.cargo, u.ifTimes2, u.artPackedNow(),
+                  u.narcOff ? 0 : u.narcPacked, u.mslPacked, u.tasPackedNow() }) {
                 spec.add(v);
             }
             ArrayNode dmg = o.putArray("dmg");
@@ -149,6 +150,12 @@ public final class ASSituation {
             }
             for (int band = 0; band < 3; band++) {
                 dmg.add(u.baseTurretDamage(band));
+            }
+            for (int band = 0; band < 3; band++) {
+                dmg.add(u.baseFlak(band));                  // (0.8.4) FLK and TOR
+            }
+            for (int band = 0; band < 3; band++) {
+                dmg.add(u.baseTorpedo(band));
             }
             ArrayNode st = o.putArray("state");
             int pos = (u.position == null) ? -1 : b.index(u.position);
@@ -171,6 +178,16 @@ public final class ASSituation {
             st.add(u.vehicleMode ? 1 : 0);
             st.add(u.aboard() ? u.carrierId() : -1);    // (0.7.10) the carrier's unit id, riding outside
             st.add(u.external ? 1 : 0);
+            st.add(u.hasSpecial() ? u.specialTargetId() : -1);   // (0.8.1) a declared charge / DFA
+            st.add(u.specialInches);
+            st.add(u.spotting() ? u.spotTargetId() : -1);        // (0.8.2) spotting: a unit id or ART_HEX + hex
+            st.add(u.narced ? 1 : 0);                            // (0.8.4) Narc beacon, stealth off, emergency master
+            st.add(u.stealthOff ? 1 : 0);
+            st.add(u.emergency);
+            st.add(u.hullDown ? 1 : 0);                          // (0.8.4.3) hull down
+            st.add(u.coolantOff);                                // (0.8.5) RHS / ECS used up
+            st.add(u.empPending | (u.empShut ? 4 : 0) | (u.empTurns << 3));   // (0.8.5.1) taser / TSEMP
+            st.add(u.oneShotsUsed);
         }
     }
 }

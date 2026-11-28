@@ -55,8 +55,10 @@ import java.util.zip.ZipOutputStream;
  */
 public final class MakeMegaMekAS {
 
-    /** The MegaMek build the Alpha Strike classes were compiled against (MegaMek 0.51.0). */
-    public static final String BUILT_FOR = "2026-06-06";
+    /** The MegaMek build the Alpha Strike classes were compiled against (MegaMek 0.51.01). */
+    public static final String BUILT_FOR = "2026-11-24";
+    /** A class only MegaMek 0.51.01 and newer have: an older MegaMek.jar can't run this Alpha Strike mode. */
+    private static final String NEEDS = "megamek/client/ui/clientGUI/CommandBarPanel.class";
 
     private MakeMegaMekAS() {
     }
@@ -78,6 +80,13 @@ public final class MakeMegaMekAS {
                 if (!e.isDirectory() && !e.getName().startsWith("META-INF/")) {
                     add.put(e.getName(), read(z.getInputStream(e)));
                 }
+            }
+        }
+        try (ZipFile src = new ZipFile(source)) {
+            if (src.getEntry(NEEDS) == null) {
+                System.err.println("This Alpha Strike mode needs MegaMek 0.51.01 or newer. " + source
+                      + " is an older MegaMek - point to your MegaMek 0.51.01 folder.");
+                System.exit(1);
             }
         }
         File tmp = new File(out.getPath() + ".tmp");
@@ -129,8 +138,8 @@ public final class MakeMegaMekAS {
         }
         System.out.println("Built " + out.getName() + " (" + add.size() + " Alpha Strike files added)");
         if (!buildDate.startsWith(BUILT_FOR)) {
-            System.out.println("WARNING: this Alpha Strike mode was made for MegaMek 0.51.0 (built " + BUILT_FOR
-                  + "); your MegaMek.jar was built " + buildDate + ". It may not work - MegaMek 0.51.0 is best.");
+            System.out.println("WARNING: this Alpha Strike mode was made for MegaMek 0.51.01 (built " + BUILT_FOR
+                  + "); your MegaMek.jar was built " + buildDate + ". It may not work - MegaMek 0.51.01 is best.");
         }
     }
 

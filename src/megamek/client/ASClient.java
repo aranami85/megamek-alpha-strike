@@ -124,7 +124,12 @@ public class ASClient extends AbstractClient {
                     }
                     reportsChanged();
                 }
-                case SENDING_GAME_SETTINGS, SENDING_PLANETARY_CONDITIONS, SENDING_MINEFIELDS -> { }
+                case SENDING_GAME_SETTINGS -> {
+                    if (packet.getObject(0) instanceof megamek.common.alphaStrike.play.ASRules rules) {
+                        game.getRules().copyFrom(rules);  // the battle's rules (optional rules on / off)
+                    }
+                }
+                case SENDING_PLANETARY_CONDITIONS, SENDING_MINEFIELDS -> { }
                 default -> {
                     return false;
                 }
@@ -155,6 +160,26 @@ public class ASClient extends AbstractClient {
         send(new Packet(PacketCommand.ENTITY_MOVE, ASOrder.move(unitId, x, y, mode, facing, air)));
     }
 
+    /**
+     * Move a unit and declare a charge (ground move) or death from above (jump) on an enemy next to where it ends.
+     *
+     * @param specialTarget the enemy unit's id (-1 = just move)
+     */
+    public void moveUnit(int unitId, int x, int y, int mode, int facing, int air, int specialTarget) {
+        send(new Packet(PacketCommand.ENTITY_MOVE, ASOrder.moveAndCharge(unitId, x, y, mode, facing, air,
+              specialTarget)));
+    }
+
+    /** Set off a unit's booby trap instead of attacking [p. 84]. */
+    public void boobyTrap(int unitId) {
+        send(new Packet(PacketCommand.ENTITY_ATTACK, ASOrder.boobyTrap(unitId)));
+    }
+
+    /** Move a unit, then try to go hull down where it ends [p. 38]. */
+    public void moveUnitHullDown(int unitId, int x, int y, int mode, int facing, int air) {
+        send(new Packet(PacketCommand.ENTITY_MOVE, ASOrder.moveHullDown(unitId, x, y, mode, facing, air)));
+    }
+
     /** Attack with a unit; targetId -1 = no attack this turn. */
     public void attack(int unitId, int targetId, boolean physical, int overheat) {
         attack(unitId, targetId, physical, overheat, -1);
@@ -162,8 +187,45 @@ public class ASClient extends AbstractClient {
 
     /** Attack plus a rear-weapons (REAR) attack on rearTargetId (-1 = none). */
     public void attack(int unitId, int targetId, boolean physical, int overheat, int rearTargetId) {
+        attack(unitId, targetId, physical, overheat, rearTargetId, artChoice());
+    }
+
+    /** Attack, REAR attack and artillery (a unit id, ASEngine.ART_HEX + hex, ART_NONE or ART_AUTO) [p. 47]. */
+    public void attack(int unitId, int targetId, boolean physical, int overheat, int rearTargetId, int artTarget) {
+        attack(unitId, targetId, physical, overheat, rearTargetId, artTarget, false);
+    }
+
+    /** The same, and switch the unit's stealth off / back on in the End Phase (stealthSwitch true) [p. 79]. */
+    public void attack(int unitId, int targetId, boolean physical, int overheat, int rearTargetId, int artTarget,
+          boolean stealthSwitch) {
         send(new Packet(PacketCommand.ENTITY_ATTACK, ASOrder.attack(unitId, targetId, physical, overheat,
-              rearTargetId)));
+              rearTargetId, artTarget, stealthSwitch)));
+    }
+
+    /** A player's attack with the stealth switch and the tasers / TSEMPs held back or not [pp. 79, 90-91]. */
+    public void attack(int unitId, int targetId, boolean physical, int overheat, int rearTargetId, int artTarget,
+          boolean stealthSwitch, boolean holdEmp) {
+        send(new Packet(PacketCommand.ENTITY_ATTACK, ASOrder.attack(unitId, targetId, physical, overheat,
+              rearTargetId, artTarget, stealthSwitch, holdEmp)));
+    }
+
+    /** A player's attack with alternate munitions too (ammoUse: see ASAmmo.uses; 0 = standard) [p. 143]. */
+    public void attack(int unitId, int targetId, boolean physical, int overheat, int rearTargetId, int artTarget,
+          boolean stealthSwitch, boolean holdEmp, int ammoUse) {
+        send(new Packet(PacketCommand.ENTITY_ATTACK, ASOrder.attack(unitId, targetId, physical, overheat,
+              rearTargetId, artTarget, stealthSwitch, holdEmp, ammoUse)));
+    }
+
+    /** A player's attack with alternate munitions and a TAG painting attack (tagTarget -1 = none) [p. 47]. */
+    public void attack(int unitId, int targetId, boolean physical, int overheat, int rearTargetId, int artTarget,
+          boolean stealthSwitch, boolean holdEmp, int ammoUse, int tagTarget) {
+        send(new Packet(PacketCommand.ENTITY_ATTACK, ASOrder.attack(unitId, targetId, physical, overheat,
+              rearTargetId, artTarget, stealthSwitch, holdEmp, ammoUse, tagTarget)));
+    }
+
+    /** The artillery choice when an attack doesn't give one: none for players; the bots let the engine pick. */
+    protected int artChoice() {
+        return megamek.common.alphaStrike.play.ASEngine.ART_NONE;
     }
 
     /** The current round's report lines, including the live combat log. */

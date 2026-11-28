@@ -77,6 +77,10 @@ public class ASUnitSprite extends Sprite {
     private boolean viewed;
     private boolean done;
     private int riders;                 // infantry riding in / on it (shown as "+n")
+    /** The colour of the "N" for a Narc beacon on a unit (also in the unit lists). */
+    public static final Color NARC_COLOR = new Color(235, 80, 235);
+    /** The colour of "HD" for a unit that is hull down. */
+    public static final Color HULL_DOWN_COLOR = new Color(225, 170, 40);
     private String targetText;          // e.g. "8+" when this unit can be attacked by the selected unit
     private boolean isTarget;           // the attack target currently chosen
 
@@ -229,6 +233,20 @@ public class ASUnitSprite extends Sprite {
             g.drawString(tag, 59, 49);
             g.setColor(new Color(140, 255, 140));
             g.drawString(tag, 58, 48);
+        }
+        if (unit.hullDown && !wreck) {
+            g.setFont(new Font("SansSerif", Font.BOLD, 11));    // hull down [p. 38]
+            g.setColor(new Color(0, 0, 0, 170));
+            g.drawString("HD", 7, 35);
+            g.setColor(HULL_DOWN_COLOR);
+            g.drawString("HD", 6, 34);
+        }
+        if (unit.narced && !wreck) {
+            g.setFont(new Font("SansSerif", Font.BOLD, 14));    // a Narc beacon on it [p. 78]
+            g.setColor(new Color(0, 0, 0, 170));
+            g.drawString("N", 7, 50);
+            g.setColor(NARC_COLOR);
+            g.drawString("N", 6, 49);
         }
         if (wreck) {
             g.setStroke(new BasicStroke(3));

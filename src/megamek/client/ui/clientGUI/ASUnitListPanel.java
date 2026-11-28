@@ -71,12 +71,18 @@ import megamek.common.enums.GamePhase;
 public class ASUnitListPanel extends JPanel {
 
     private final IntConsumer onClick;
+    private IntConsumer onDoubleClick = id -> { };
     private final JPanel sections = new JPanel();
     private final Map<Integer, JList<ASUnit>> lists = new LinkedHashMap<>();
     private final Map<Integer, JLabel> headers = new LinkedHashMap<>();
     private ASGame game;
     private GamePhase phase = GamePhase.UNKNOWN;
     private boolean updating;
+
+    /** Double-click on a unit: gets its id (the game window opens its unit window). */
+    public void setOnDoubleClick(IntConsumer onDoubleClick) {
+        this.onDoubleClick = onDoubleClick;
+    }
 
     /** The unit lists; onClick gets the id of a clicked unit. */
     public ASUnitListPanel(IntConsumer onClick) {
@@ -150,6 +156,10 @@ public class ASUnitListPanel extends JPanel {
                 @Override
                 public void mouseClicked(java.awt.event.MouseEvent e) {
                     int i = list.locationToIndex(e.getPoint());
+                    if ((i >= 0) && (e.getClickCount() >= 2)) {
+                        onDoubleClick.accept(list.getModel().getElementAt(i).getId());
+                        return;
+                    }
                     if ((i >= 0) && (i == list.getSelectedIndex())) {
                         onClick.accept(list.getModel().getElementAt(i).getId());
                     }
@@ -239,8 +249,13 @@ public class ASUnitListPanel extends JPanel {
             String heat = (u.heat > 0) ? ASMessages.getString("ASUnitListPanel.heat", u.heat) : "";
             String row = ASMessages.getString("ASUnitListPanel.row", u.armor, u.fullArmor, u.structure,
                   u.fullStructure, heat, u.pv);
+            String narc = (u.narced && !dead) ? ASMessages.getString("ASUnitListPanel.narc") : "";
+            narc += (u.hullDown && !dead) ? ASMessages.getString("ASUnitListPanel.hullDown") : "";
+            narc += (((u.empTurns > 0) || (u.empPending > 0)) && !dead) ? ASMessages.getString("ASUnitListPanel.emp")
+                  : "";
+            narc += (u.painted && !dead) ? ASMessages.getString("ASUnitListPanel.painted") : "";
             label.setText("<html><b" + nameStyle + ">" + (dead ? "<s>" + u.name + "</s>" : u.name)
-                  + "</b><br><small>" + row + "<br>" + status(u) + "</small></html>");
+                  + "</b>" + narc + "<br><small>" + row + "<br>" + status(u) + "</small></html>");
             label.setBorder(BorderFactory.createEmptyBorder(3, 4, 3, 4));
             label.setIconTextGap(6);
             return label;
